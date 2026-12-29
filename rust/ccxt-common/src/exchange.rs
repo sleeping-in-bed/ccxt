@@ -21,6 +21,8 @@
 
 #![allow(non_snake_case)]
 
+pub mod exact;
+
 use indexmap::IndexMap as HashMap;
 use std::sync::Arc;
 use hmac::{Hmac, Mac};
@@ -149,6 +151,8 @@ fn now_ms() -> i64 {
 pub struct Internals {
     pub position_sockets: crate::pro::ws_client::PositionSockets,
     pub http_client:    Option<reqwest::Client>,
+    // Exact submissions never inherit a caller's retry or redirect policy.
+    exact_http_client: Option<reqwest::Client>,
     /// `validateServerSsl` the cached `http_client` was built with, so a later flip rebuilds it.
     pub http_client_validates_ssl: bool,
     pub describe_cb:    Option<DescribeCallback>,
@@ -317,6 +321,7 @@ impl Default for Internals {
         Self {
             position_sockets: Default::default(),
             http_client:      None,
+            exact_http_client: None,
             http_client_validates_ssl: true,
             describe_cb:      None,
             last_rest_ts:     0,
@@ -1044,10 +1049,14 @@ impl Exchange {
 
     fn http_client(&mut self) -> &reqwest::Client {
         let validates_ssl = self.validates_server_ssl();
+        let exact = exact::guarded();
         if self.internals.http_client_validates_ssl != validates_ssl {
             self.internals.http_client = None;
+            self.internals.exact_http_client = None;
         }
-        if self.internals.http_client.is_none() {
+        if exact && self.internals.exact_http_client.is_none()
+            || !exact && self.internals.http_client.is_none()
+        {
             let mut b = reqwest::Client::builder()
                 .timeout(std::time::Duration::from_millis(self.timeout_ms()))
                 // Transparent gzip: many exchanges return large JSON payloads
@@ -1100,10 +1109,16 @@ impl Exchange {
                 // with rustls this also skips the hostname check
                 b = b.danger_accept_invalid_certs(true);
             }
-            self.internals.http_client = Some(b.build().expect("reqwest client"));
+            if exact {
+                self.internals.exact_http_client = Some(b.redirect(reqwest::redirect::Policy::none())
+                    .retry(reqwest::retry::never()).build().expect("exact order HTTP client"));
+            } else {
+                self.internals.http_client = Some(b.build().expect("reqwest client"));
+            }
             self.internals.http_client_validates_ssl = validates_ssl;
         }
-        self.internals.http_client.as_ref().unwrap()
+        if exact { self.internals.exact_http_client.as_ref().unwrap() }
+        else { self.internals.http_client.as_ref().unwrap() }
     }
 
     fn timeout_ms(&self) -> u64 {
@@ -2009,6 +2024,9 @@ pub trait ExchangeRuntime: crate::exchange_generated::ExchangeBase {
         headers: HashMap<String, String>,
         body:    Option<String>,
     ) -> impl ::std::future::Future<Output = Result<Value>> + Send { async move {
+        // The URL and body are the signer's final strings. Check them before
+        // touching the mock, HTTP client, request history or outgoing counters.
+        exact::before_transport(method, url, body.as_deref())?;
         timings_add(1, 0, 0);
         self.last_request_url     = Value::Str(url.to_string().into());
         self.last_request_headers = Value::Map(headers.iter()
@@ -2140,6 +2158,7 @@ pub trait ExchangeRuntime: crate::exchange_generated::ExchangeBase {
         }
         let api_arg = Value::Array(scope_segments.iter().map(|s| Value::Str(s.clone().into())).collect());
         let scope_lookup: String = scope_segments.first().cloned().unwrap_or_default();
+        exact::before_sign(verb, &params)?;
         // Static dispatch to the derived exchange's sign override.
         let signed = crate::exchange::DerivedExchange::sign(
             self,
@@ -2159,6 +2178,9 @@ pub trait ExchangeRuntime: crate::exchange_generated::ExchangeBase {
             if !url.is_empty() {
                 return self.fetch_typed(&url, &method, headers, body).await;
             }
+        }
+        if exact::guarded() {
+            return Err(ExchangeError::new("ExactOrderRejected", "missing signed order"));
         }
         let base = self.url_for_scope(&scope_lookup).ok_or_else(|| ExchangeError::new(
             "BadRequest",

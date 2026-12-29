@@ -356,6 +356,14 @@ export class RustBasePrinter implements IRPrinter {
         // Keep the normal resolution path for ambiguous IDs and missing metadata.
         if (!ctx.isPrediction) {
             switch (method.name) {
+            // The opt-in exact-order scope owns the decimal text. The generated
+            // unified signature still carries an f64 for legacy callers.
+            case 'priceToPrecision':
+            case 'amountToPrecision': {
+                const field = method.name === 'priceToPrecision' ? 'Price' : 'Amount';
+                lines.push(`        if let Some(text) = crate::exchange::exact::render(symbol, crate::exchange::exact::Field::${field}, &${field.toLowerCase()}) { return Some(text); }`);
+                break;
+            }
             case 'safeSymbol':
                 lines.push('        if let Some(symbol) = self.cached_single_symbol(marketId) { return symbol; }');
                 break;

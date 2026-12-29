@@ -1,0 +1,13 @@
+[
+  {"venue":"binance","unit":"base","quantity":"9007199254740993","price":"0.00000000000000000001234567890123456789","step":"1","tick":"1e-38","contractSize":"1","native":"9007199254740993","nativeUnit":"base"},
+  {"venue":"binance","unit":"base","quantity":"0.02000000000000000001","price":"47000.1000000000001","step":"1e-20","tick":"1e-13","contractSize":"1","native":"0.02000000000000000001","nativeUnit":"base"},
+  {"venue":"binance","unit":"base","quantity":"0.0299","price":"47000","step":"0.01","tick":"0.1","contractSize":"1","reject":"OffStep"},
+  {"venue":"binance","unit":"base","quantity":"1","price":"47000.15","step":"0.01","tick":"0.1","contractSize":"1","reject":"OffStep"},
+  {"venue":"bybit","unit":"base","quantity":"0.001","price":"50000","step":"0.001","tick":"0.1","contractSize":"1","minCost":"50","native":"0.001","nativeUnit":"base"},
+  {"venue":"bybit","unit":"base","quantity":"0.001","price":"49999.9","step":"0.001","tick":"0.1","contractSize":"1","minCost":"50","reject":"OutsideLimits"},
+  {"venue":"okx","unit":"base","quantity":"0.02","price":"47000.1","step":"0.01","tick":"0.1","contractSize":"0.01","native":"2","nativeUnit":"contracts"},
+  {"venue":"gate","unit":"base","quantity":"0.000300000000000000003","price":"47000.1","step":"1","tick":"0.1","contractSize":"0.000100000000000000001","native":"3","nativeUnit":"contracts"},
+  {"venue":"gate","unit":"base","quantity":"0.0003","price":"47000.1","step":"1","tick":"0.1","contractSize":"0.000100000000000000001","reject":"OffStep"},
+  {"venue":"mexc","unit":"contracts","quantity":"200","price":"47000.1","step":"1","tick":"0.1","contractSize":"0.0001","native":"200","nativeUnit":"contracts"},
+  {"venue":"kucoinfutures","unit":"base","quantity":"0.02","price":"47000.1","step":"1","tick":"0.1","contractSize":"0.001","native":"20","nativeUnit":"contracts"}
+]

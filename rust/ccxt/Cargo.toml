@@ -134,3 +134,7 @@ all = ["alpaca", "apex", "aster", "backpack", "bequant", "bigone", "binance", "b
 # no single rustc invocation compiles the whole generated surface at once (CI
 # memory ceiling); this crate re-exports it at its root.
 ccxt-base = { path = "../ccxt-base", version = "4.5.98", features = ["engine"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt"] }
+serde_json = "1"
