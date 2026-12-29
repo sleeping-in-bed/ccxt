@@ -2368,7 +2368,7 @@ export default class bybit extends bybitRest {
             }
             const balance = this.safeDict (this.balance, account, {});
             balance['info'] = info;
-            const timestamp = this.safeInteger (message, 'ts');
+            const timestamp = this.safeInteger2 (message, 'ts', 'creationTime');
             balance['timestamp'] = timestamp;
             balance['datetime'] = this.iso8601 (timestamp);
             this.balance[account] = this.safeBalance (balance);
@@ -2376,7 +2376,7 @@ export default class bybit extends bybitRest {
             client.resolve (this.balance[account], messageHash);
         } else {
             this.balance['info'] = info;
-            const timestamp = this.safeInteger (message, 'ts');
+            const timestamp = this.safeInteger2 (message, 'ts', 'creationTime');
             this.balance['timestamp'] = timestamp;
             this.balance['datetime'] = this.iso8601 (timestamp);
             this.balance = this.safeBalance (this.balance);

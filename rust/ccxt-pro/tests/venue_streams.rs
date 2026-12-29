@@ -1148,3 +1148,29 @@ fn mexc_balance_uses_envelope_time_only_when_row_time_is_missing() {
     }
     drop_client(URL);
 }
+
+#[cfg(feature = "bybit")]
+#[test]
+fn bybit_wallet_preserves_creation_time_without_replacing_explicit_ts() {
+    use ccxt_pro::pro::ws_client::{client_value, ClientHandle};
+    use ccxt_pro::Bybit;
+    const URL: &str = "ws://127.0.0.1:1/bybit-balance-time";
+    let mut ex = Bybit::new(Value::from(json!({})));
+    let client = ClientHandle::from_value(&client_value(URL));
+    let at = 1_775_666_788_900_i64;
+    for (mut event, expected) in [
+        (json!({"creationTime":at}), Some(at)),
+        (json!({"creationTime":at, "ts":at-1}), Some(at - 1)),
+        (json!({"ts":at}), Some(at)),
+        (json!({}), None),
+    ] {
+        event["topic"] = json!("wallet");
+        event["data"] = json!([{"accountType":"UNIFIED","coin":[{"coin":"USDT","walletBalance":"11.00","locked":"1.00","equity":"11.00"}]}]);
+        let Value::Dict(message) = Value::from(event) else {
+            unreachable!()
+        };
+        ex.handle_balance(client.clone(), message);
+        assert_eq!(ex.balance["unified"].at("timestamp").as_i64(), expected);
+    }
+    drop_client(URL);
+}
