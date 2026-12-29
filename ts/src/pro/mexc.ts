@@ -4,8 +4,8 @@
 import { sha256 } from '@noble/hashes/sha2.js';
 import mexcRest from '../mexc.js';
 import { ArgumentsRequired, AuthenticationError, NotSupported, ExchangeError } from '../base/errors.js';
-import { ArrayCache, ArrayCacheBySymbolById, ArrayCacheByTimestamp } from '../base/ws/Cache.js';
-import type { Int, List, OHLCV, Str, OrderBook, Order, Trade, Ticker, Balances, Dict, NullableDict, Tickers, Strings, FundingRate, Fee, Market, MarketInterface } from '../base/types.js';
+import { ArrayCache, ArrayCacheBySymbolById, ArrayCacheBySymbolBySide, ArrayCacheByTimestamp } from '../base/ws/Cache.js';
+import type { Int, List, OHLCV, Str, OrderBook, Order, Trade, Ticker, Balances, Dict, NullableDict, Tickers, Strings, FundingRate, Fee, Market, MarketInterface, Position } from '../base/types.js';
 import type { WsOrderBook } from '../base/ws/OrderBook.js';
 import type { OrderBookSide } from '../base/ws/OrderBookSide.js';
 import Client from '../base/ws/Client.js';
@@ -33,6 +33,7 @@ export default class mexc extends mexcRest {
                 'watchOHLCV': true,
                 'watchOrderBook': true,
                 'watchOrders': true,
+                'watchPositions': true,
                 'watchTicker': true,
                 'watchTickers': true,
                 'watchBidsAsks': true,
@@ -1057,6 +1058,27 @@ export default class mexc extends mexcRest {
         return this.filterBySinceLimit (trades, since, limitResolved, 'timestamp', true);
     }
 
+    /**
+     * @ignore
+     * @method
+     * @name mexc#isSwapTradeReplay
+     * @description match an exact replay without hiding corrections for the same trade id
+     * @param {object} cache public trades or private fills
+     * @param {string} symbol unified contract symbol
+     * @param {string} tradeId exchange transaction id
+     * @param {object} data original contract trade
+     * @returns {boolean} whether the cached frame matches
+     */
+    isSwapTradeReplay (cache: ArrayCache, symbol: string, tradeId: string, data: Dict): boolean {
+        const bySymbol = this.safeDict (cache.hashmap, symbol, {});
+        const previous = this.safeDict (bySymbol, tradeId);
+        if (previous === undefined) {
+            return false;
+        }
+        const info = this.safeDict (previous, 'info', {});
+        return this.json (info) === this.json (data);
+    }
+
     handleTrades (client: Client, message: Dict): void {
         // protobuf
         // {
@@ -1101,7 +1123,8 @@ export default class mexc extends mexcRest {
         //                "T": 2,
         //                "O": 3,
         //                "M": 2,
-        //                "t": 1760368563597
+        //                "t": 1760368563597,
+        //                "i": "17517861972"
         //            }
         //         ],
         //         "channel": "push.deal",
@@ -1114,7 +1137,11 @@ export default class mexc extends mexcRest {
         const messageHash = 'trades:' + symbol;
         if (!(symbol in this.trades)) {
             const limit = this.safeInteger (this.options, 'tradesLimit', 1000);
-            this.trades[symbol] = new ArrayCache (limit);
+            if (market['spot']) {
+                this.trades[symbol] = new ArrayCache (limit);
+            } else {
+                this.trades[symbol] = new ArrayCacheBySymbolById (limit);
+            }
         }
         const stored = this.trades[symbol];
         const d = this.safeDictN (message, [ 'd', 'publicAggreDeals' ]);
@@ -1122,16 +1149,39 @@ export default class mexc extends mexcRest {
         if (d === undefined) {
             trades = this.safeList (message, 'data', []);
         }
+        // Reject a malformed batch before partially updating the live cache.
+        if (!market['spot']) {
+            for (let i = 0; i < trades.length; i++) {
+                const entry = this.safeDict (trades, i, {});
+                if (this.safeString (entry, 'i', '') === '') {
+                    client.reject (new ExchangeError (this.id + ' push.deal missing trade id'), messageHash);
+                    return;
+                }
+                if (this.safeString (entry, 'v') === undefined) {
+                    client.reject (new ExchangeError (this.id + ' push.deal missing trade volume'), messageHash);
+                    return;
+                }
+            }
+        }
+        let updated = false;
         for (let j = 0; j < trades.length; j++) {
             let parsedTrade: Trade;
             if (market['spot']) {
                 parsedTrade = this.parseWsTrade (this.safeDict (trades, j), market);
             } else {
-                parsedTrade = this.parseTrade (this.safeDict (trades, j, {}), market);
+                const data = this.safeDict (trades, j, {});
+                const tradeId = this.safeString (data, 'i', '');
+                if (this.isSwapTradeReplay (stored, symbol, tradeId, data)) {
+                    continue;
+                }
+                parsedTrade = this.parseTrade (data, market);
             }
             stored.append (parsedTrade);
+            updated = true;
         }
-        client.resolve (stored, messageHash);
+        if (updated || market['spot']) {
+            client.resolve (stored, messageHash);
+        }
     }
 
     /**
@@ -1221,10 +1271,25 @@ export default class mexc extends mexcRest {
         const marketId = this.safeString2 (message, 's', 'symbol', futuresMarketId);
         const market = this.safeMarket (marketId);
         const symbol = this.safeString (market, 'symbol', '');
+        const symbolSpecificMessageHash = messageHash + ':' + symbol;
         let trade: Trade;
         if (market['spot']) {
             trade = this.parseWsTrade (data, market);
         } else if (data !== undefined) {
+            const tradeId = this.safeString (data, 'id', '');
+            if (tradeId === '') {
+                const error = new ExchangeError (this.id + ' push.personal.order.deal missing trade id');
+                if (messageHash in client.futures) {
+                    client.reject (error, messageHash);
+                }
+                if (symbolSpecificMessageHash in client.futures) {
+                    client.reject (error, symbolSpecificMessageHash);
+                }
+                return;
+            }
+            if ((this.myTrades !== undefined) && this.isSwapTradeReplay (this.myTrades, symbol, tradeId, data)) {
+                return;
+            }
             trade = this.parseTrade (this.extend ({}, data), market);
         } else {
             return;
@@ -1236,9 +1301,106 @@ export default class mexc extends mexcRest {
             this.myTrades = trades;
         }
         trades.append (trade);
-        client.resolve (trades, messageHash);
-        const symbolSpecificMessageHash = messageHash + ':' + symbol;
-        client.resolve (trades, symbolSpecificMessageHash);
+        // A symbol-specific fill must not queue a stale global response (or vice versa).
+        if (messageHash in client.futures) {
+            client.resolve (trades, messageHash);
+        }
+        if (symbolSpecificMessageHash in client.futures) {
+            client.resolve (trades, symbolSpecificMessageHash);
+        }
+    }
+
+    /**
+     * @method
+     * @name mexc#watchPositions
+     * @description watch contract position changes, including closed positions, without an initial snapshot
+     * @see https://www.mexc.com/api-docs/futures/websocket-api/position
+     * @see https://www.mexc.com/api-docs/futures/websocket-api/subscription-filtering
+     * @param {string[]} [symbols] unified swap symbols to watch
+     * @param {int} [since] earliest update timestamp in milliseconds
+     * @param {int} [limit] maximum number of positions to return
+     * @param {object} [params] extra parameters specific to the exchange API endpoint
+     * @param {string} [params.type] swap only
+     * @returns {object[]} a list of [position structures]{@link https://docs.ccxt.com/#/?id=position-structure}
+     */
+    override async watchPositions (symbols: Strings = undefined, since: Int = undefined, limit: Int = undefined, params: Dict = {}): Promise<Position[]> {
+        if (this.markets === undefined) {
+            await this.loadMarkets ();
+        }
+        const [ marketType, paramsMarketType ] = this.handleMarketTypeAndParams ('watchPositions', undefined, params, 'swap');
+        if (marketType !== 'swap') {
+            throw new NotSupported (this.id + ' watchPositions() supports swap markets only');
+        }
+        const symbolsNormalized: Strings = this.marketSymbols (symbols, 'swap');
+        let messageHash = 'positions';
+        if ((symbolsNormalized !== undefined) && !this.isEmpty (symbolsNormalized)) {
+            messageHash += '::' + symbolsNormalized.join (',');
+        }
+        // Login subscribes to all private channels. personal.filter would replace
+        // the other subscriptions on this connection, so filter symbols locally.
+        const updates = await this.watchSwapPrivate (messageHash, paramsMarketType) as Position[];
+        if (this.newUpdates) {
+            return this.filterBySymbolsSinceLimit (updates, symbolsNormalized, since, limit, true);
+        }
+        return this.filterBySymbolsSinceLimit (this.positions, symbolsNormalized, since, limit, true);
+    }
+
+    /**
+     * @ignore
+     * @method
+     * @name mexc#handlePositions
+     * @description update the current connection's position cache from one contract push
+     * @see https://www.mexc.com/api-docs/futures/websocket-api/position
+     * @param {object} client websocket client
+     * @param {object} message private position push
+     * @returns {void}
+     */
+    handlePositions (client: Client, message: Dict): void {
+        const data = this.safeDict (message, 'data');
+        const positionType = this.safeString (data, 'positionType');
+        const positionId = this.safeString (data, 'positionId');
+        const marketId = this.safeString (data, 'symbol');
+        const contracts = this.safeNumber (data, 'holdVol');
+        const timestamp = this.safeInteger (data, 'updateTime');
+        if ((data === undefined) || (positionId === undefined) || (marketId === undefined) || (contracts === undefined) || (timestamp === undefined) || ((positionType !== '1') && (positionType !== '2'))) {
+            return;
+        }
+        const position = this.parsePosition (data);
+        position['id'] = positionId;
+        const symbol = this.safeString (position, 'symbol', '');
+        if (this.positions === undefined) {
+            this.positions = new ArrayCacheBySymbolBySide ();
+        }
+        const cache = this.positions;
+        const bySide = this.safeDict (cache.hashmap, symbol, {});
+        const previous = this.safeDict (bySide, position['side']);
+        if (previous !== undefined) {
+            const previousTime = this.safeInteger (previous, 'timestamp');
+            const previousInfo = this.safeDict (previous, 'info', {});
+            const previousVersion = this.safeInteger (previousInfo, 'version');
+            const version = this.safeInteger (data, 'version');
+            if ((previousTime !== undefined) && (timestamp < previousTime)) {
+                return;
+            }
+            if ((positionId === this.safeString (previous, 'id')) && (version !== undefined) && (previousVersion !== undefined) && (version < previousVersion)) {
+                return;
+            }
+        }
+        cache.append (position);
+        const updates: Position[] = [ position ];
+        const hashes: string[] = this.findMessageHashes (client, 'positions');
+        for (let i = 0; i < hashes.length; i++) {
+            const messageHash = this.safeString (hashes, i, '');
+            if (messageHash === 'positions') {
+                client.resolve (updates, messageHash);
+            } else {
+                const parts = messageHash.split ('::');
+                const symbols = this.safeString (parts, 1, '').split (',');
+                if (symbols.indexOf (symbol) >= 0) {
+                    client.resolve (updates, messageHash);
+                }
+            }
+        }
     }
 
     override parseWsTrade (trade: NullableDict, market: Market = undefined): Trade {
@@ -2260,6 +2422,22 @@ export default class mexc extends mexcRest {
     }
 
     override handleMessage (client: Client, message: Dict): void {
+        const swapChannel = this.safeString (message, 'channel');
+        if ((swapChannel === 'rs.login') && ('login' in client.subscriptions) && (this.safeString (message, 'data') === 'success')) {
+            // MEXC pushes deltas only. No position from the old socket can
+            // be taken as current, including one closed during the outage.
+            this.positions = undefined;
+            client.subscriptions['authenticated'] = true;
+            return;
+        }
+        if ((swapChannel === 'rs.error') && ('login' in client.subscriptions) && !('authenticated' in client.subscriptions)) {
+            delete client.subscriptions['login'];
+            client.reject (new AuthenticationError (this.id + ' swap websocket login failed'));
+            return;
+        }
+        if (((swapChannel === 'push.personal.position') || (swapChannel === 'push.personal.order.deal')) && !('authenticated' in client.subscriptions)) {
+            return;
+        }
         if ('msg' in message) {
             this.handleSubscriptionStatus (client, message);
             return;
@@ -2290,6 +2468,7 @@ export default class mexc extends mexcRest {
             'push.personal.asset': this.handleBalance,
             'private.deals.v3.api': this.handleMyTrade,
             'push.personal.order.deal': this.handleMyTrade,
+            'push.personal.position': this.handlePositions,
             'pong': this.handlePong,
             'push.funding.rate': this.handleFundingRate,
         };

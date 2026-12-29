@@ -1729,7 +1729,7 @@ pub trait ExchangeRuntime: crate::exchange_generated::ExchangeBase {
         // `futures` live from the registry, so this stays coherent as
         // subscriptions come and go.
         if let Value::Dict(m) = &mut self.clients {
-            Arc::make_mut(m).insert(url.clone(), crate::pro::ws_client::client_value(&url));
+            Arc::make_mut(m).insert(url.clone(), crate::pro::ws_client::state_value(&client));
         }
         // Run the bootstrap after connecting (deltas queue on the socket)
         // but before waiting for frames. A quiet socket has no frame to wake us.
@@ -1845,8 +1845,13 @@ pub trait ExchangeRuntime: crate::exchange_generated::ExchangeBase {
                 let s = serde_json::Value::from(&msg).to_string();
                 eprintln!("[wsmsg] {}", s.chars().take(n).collect::<String>());
             }
+            // A queued message must never reach a replacement at the same URL.
+            if !crate::pro::ws_client::get_client(&url).is_some_and(|c| Arc::ptr_eq(&client, &c)) {
+                if client.heartbeat_timed_out() { panic!("[RequestTimeout] websocket ping-pong timed out"); }
+                panic!("[NetworkError] websocket connection closed");
+            }
             let mut client_handle = crate::pro::ws_client::ClientHandle::from_value(
-                &crate::pro::ws_client::client_value(&url));
+                &crate::pro::ws_client::state_value(&client));
             self.ws_handle_message(&mut client_handle, msg).await;
         }
     } }

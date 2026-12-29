@@ -75,6 +75,371 @@
                 "disabledJava": "same protobuf gap the exchange-level skipJava entry already records",
                 "disabledRS": "the rust base has no protobuf decoder"
             }
+        ],
+        "watchTrades": [
+            {
+                "description": "contract transaction ids distinguish same-millisecond deals and deduplicate a replay",
+                "input": [
+                    "BTC/USDT:USDT"
+                ],
+                "url": "wss://contract.mexc.com/edge",
+                "messages": [
+                    {
+                        "channel": "push.deal",
+                        "symbol": "BTC_USDT",
+                        "ts": 1781768636372,
+                        "data": [
+                            {
+                                "p": 64410.3,
+                                "v": 5,
+                                "T": 2,
+                                "O": 3,
+                                "M": 1,
+                                "t": 1781768636372,
+                                "i": "17517861972"
+                            },
+                            {
+                                "p": 64410.3,
+                                "v": 5,
+                                "T": 2,
+                                "O": 3,
+                                "M": 1,
+                                "t": 1781768636372,
+                                "i": 17517861973
+                            },
+                            {
+                                "p": 64410.3,
+                                "v": 5,
+                                "T": 2,
+                                "O": 3,
+                                "M": 1,
+                                "t": 1781768636372,
+                                "i": "17517861972"
+                            },
+                            {
+                                "p": 64410.3,
+                                "v": 5,
+                                "T": 2,
+                                "O": 3,
+                                "M": 1,
+                                "t": 1781768636372,
+                                "i": 17517861973
+                            }
+                        ]
+                    }
+                ],
+                "sentMessages": [
+                    {
+                        "method": "sub.deal",
+                        "param": {
+                            "symbol": "BTC_USDT"
+                        }
+                    }
+                ],
+                "parsedResponses": [
+                    [
+                        {
+                            "id": "17517861972",
+                            "order": null,
+                            "timestamp": 1781768636372,
+                            "datetime": "2026-06-18T07:43:56.372Z",
+                            "symbol": "BTC/USDT:USDT",
+                            "type": null,
+                            "side": "sell",
+                            "takerOrMaker": "taker",
+                            "price": 64410.3,
+                            "amount": 5,
+                            "cost": 32.20515,
+                            "fee": {
+                                "cost": null,
+                                "currency": null
+                            },
+                            "info": {
+                                "p": 64410.3,
+                                "v": 5,
+                                "T": 2,
+                                "O": 3,
+                                "M": 1,
+                                "t": 1781768636372,
+                                "i": "17517861972"
+                            },
+                            "fees": []
+                        },
+                        {
+                            "id": "17517861973",
+                            "order": null,
+                            "timestamp": 1781768636372,
+                            "datetime": "2026-06-18T07:43:56.372Z",
+                            "symbol": "BTC/USDT:USDT",
+                            "type": null,
+                            "side": "sell",
+                            "takerOrMaker": "taker",
+                            "price": 64410.3,
+                            "amount": 5,
+                            "cost": 32.20515,
+                            "fee": {
+                                "cost": null,
+                                "currency": null
+                            },
+                            "info": {
+                                "p": 64410.3,
+                                "v": 5,
+                                "T": 2,
+                                "O": 3,
+                                "M": 1,
+                                "t": 1781768636372,
+                                "i": 17517861973
+                            },
+                            "fees": []
+                        }
+                    ]
+                ]
+            }
+        ],
+        "watchMyTrades": [
+            {
+                "description": "personal order deal uses the fill id independently of the order id",
+                "input": [
+                    "BTC/USDT:USDT"
+                ],
+                "url": "wss://contract.mexc.com/edge",
+                "messages": [
+                    {
+                        "channel": "rs.login",
+                        "data": "success",
+                        "ts": "1781768636372"
+                    },
+                    {
+                        "channel": "push.personal.order.deal",
+                        "ts": 1781768636372,
+                        "data": {
+                            "symbol": "BTC_USDT",
+                            "id": 17517861972,
+                            "orderId": "265307163526610432",
+                            "side": 4,
+                            "vol": 5,
+                            "price": 64410.3,
+                            "feeCurrency": "USDT",
+                            "fee": 0.225,
+                            "timestamp": 1781768636372,
+                            "positionMode": 1,
+                            "isTaker": true
+                        }
+                    }
+                ],
+                "sentMessages": [
+                    {
+                        "method": "login",
+                        "param": {
+                            "apiKey": "key",
+                            "signature": "mock",
+                            "reqTime": "0"
+                        }
+                    }
+                ],
+                "sentSkipKeys": [
+                    "reqTime",
+                    "signature"
+                ],
+                "parsedResponses": [
+                    [
+                        {
+                            "id": "17517861972",
+                            "order": "265307163526610432",
+                            "timestamp": 1781768636372,
+                            "datetime": "2026-06-18T07:43:56.372Z",
+                            "symbol": "BTC/USDT:USDT",
+                            "type": null,
+                            "side": "sell",
+                            "takerOrMaker": "taker",
+                            "price": 64410.3,
+                            "amount": 5,
+                            "cost": 32.20515,
+                            "fee": {
+                                "currency": "USDT",
+                                "cost": 0.225
+                            },
+                            "info": {
+                                "symbol": "BTC_USDT",
+                                "id": 17517861972,
+                                "orderId": "265307163526610432",
+                                "side": 4,
+                                "vol": 5,
+                                "price": 64410.3,
+                                "feeCurrency": "USDT",
+                                "fee": 0.225,
+                                "timestamp": 1781768636372,
+                                "positionMode": 1,
+                                "isTaker": true
+                            },
+                            "fees": [
+                                {
+                                    "currency": "USDT",
+                                    "cost": 0.225
+                                }
+                            ]
+                        }
+                    ]
+                ]
+            }
+        ],
+        "watchPositions": [
+            {
+                "description": "contract position and explicit close on the same login",
+                "input": [],
+                "url": "wss://contract.mexc.com/edge",
+                "messages": [
+                    {
+                        "channel": "rs.login",
+                        "data": "success",
+                        "ts": "1781768636372"
+                    },
+                    {
+                        "channel": "push.personal.position",
+                        "ts": 1781768636372,
+                        "data": {
+                            "positionId": 123456789,
+                            "symbol": "BTC_USDT",
+                            "positionType": 1,
+                            "openType": 1,
+                            "state": 1,
+                            "holdVol": 10,
+                            "openAvgPrice": 45000.5,
+                            "pnl": 100.5,
+                            "im": 2250.025,
+                            "leverage": 20,
+                            "updateTime": 1781768636372,
+                            "version": 1
+                        }
+                    },
+                    {
+                        "channel": "push.personal.position",
+                        "ts": 1781768636373,
+                        "data": {
+                            "positionId": 123456789,
+                            "symbol": "BTC_USDT",
+                            "positionType": 1,
+                            "openType": 1,
+                            "state": 3,
+                            "holdVol": 0,
+                            "openAvgPrice": 45000.5,
+                            "pnl": 0,
+                            "im": 0,
+                            "leverage": 20,
+                            "updateTime": 1781768636373,
+                            "version": 2
+                        }
+                    }
+                ],
+                "sentMessages": [
+                    {
+                        "method": "login",
+                        "param": {
+                            "apiKey": "key",
+                            "signature": "mock",
+                            "reqTime": "0"
+                        }
+                    }
+                ],
+                "sentSkipKeys": [
+                    "reqTime",
+                    "signature"
+                ],
+                "parsedResponses": [
+                    [
+                        {
+                            "info": {
+                                "positionId": 123456789,
+                                "symbol": "BTC_USDT",
+                                "positionType": 1,
+                                "openType": 1,
+                                "state": 1,
+                                "holdVol": 10,
+                                "openAvgPrice": 45000.5,
+                                "pnl": 100.5,
+                                "im": 2250.025,
+                                "leverage": 20,
+                                "updateTime": 1781768636372,
+                                "version": 1
+                            },
+                            "id": "123456789",
+                            "symbol": "BTC/USDT:USDT",
+                            "contracts": 10,
+                            "contractSize": 0.0001,
+                            "entryPrice": 45000.5,
+                            "positionMargin": 2250.025,
+                            "collateral": 2350.525,
+                            "side": "long",
+                            "unrealizedPnl": 100.5,
+                            "realizedPnl": null,
+                            "leverage": 20,
+                            "percentage": 4.46,
+                            "marginMode": "isolated",
+                            "notional": null,
+                            "markPrice": null,
+                            "lastPrice": null,
+                            "liquidationPrice": null,
+                            "initialMargin": 2250.025,
+                            "initialMarginPercentage": 0.05,
+                            "maintenanceMargin": null,
+                            "maintenanceMarginPercentage": null,
+                            "marginRatio": null,
+                            "timestamp": 1781768636372,
+                            "datetime": "2026-06-18T07:43:56.372Z",
+                            "hedged": null,
+                            "stopLossPrice": null,
+                            "takeProfitPrice": null,
+                            "lastUpdateTimestamp": null
+                        }
+                    ],
+                    [
+                        {
+                            "info": {
+                                "positionId": 123456789,
+                                "symbol": "BTC_USDT",
+                                "positionType": 1,
+                                "openType": 1,
+                                "state": 3,
+                                "holdVol": 0,
+                                "openAvgPrice": 45000.5,
+                                "pnl": 0,
+                                "im": 0,
+                                "leverage": 20,
+                                "updateTime": 1781768636373,
+                                "version": 2
+                            },
+                            "id": "123456789",
+                            "symbol": "BTC/USDT:USDT",
+                            "contracts": 0,
+                            "contractSize": 0.0001,
+                            "entryPrice": 45000.5,
+                            "positionMargin": null,
+                            "collateral": null,
+                            "side": "long",
+                            "unrealizedPnl": 0,
+                            "realizedPnl": null,
+                            "leverage": 20,
+                            "percentage": null,
+                            "marginMode": "isolated",
+                            "notional": null,
+                            "markPrice": null,
+                            "lastPrice": null,
+                            "liquidationPrice": null,
+                            "initialMargin": null,
+                            "initialMarginPercentage": null,
+                            "maintenanceMargin": null,
+                            "maintenanceMarginPercentage": null,
+                            "marginRatio": null,
+                            "timestamp": 1781768636373,
+                            "datetime": "2026-06-18T07:43:56.373Z",
+                            "hedged": null,
+                            "stopLossPrice": null,
+                            "takeProfitPrice": null,
+                            "lastUpdateTimestamp": null
+                        }
+                    ]
+                ]
+            }
         ]
     }
 }

@@ -232,6 +232,9 @@ fn bump(c: &mut ClientCore) {
 /// Settle an open single-flight and clear its `futures` entry, so the next
 /// cycle elects a fresh leader. False when `hash` names no open flight.
 fn core_flight_settle(c: &mut ClientCore, hash: &str, res: Result<Value, Value>) -> bool {
+    // Regular watches have no flight slot, but resolve/reject must retire
+    // their waiter too. Otherwise find_message_hashes matches old scopes.
+    c.futures.remove(hash);
     match c.flights.get_mut(hash) {
         Some(slot) if slot.open => {
             slot.open = false;
@@ -239,7 +242,6 @@ fn core_flight_settle(c: &mut ClientCore, hash: &str, res: Result<Value, Value>)
         }
         _ => return false,
     }
-    c.futures.remove(hash);
     true
 }
 
@@ -1297,7 +1299,13 @@ pub fn mock_reject_futures(url: &str) {
 pub fn client_value(url: &str) -> Value {
     // Pre-register the slot so subscriptions written on this handle (before the
     // socket connects) persist and read back — upbit-style subscribe building.
-    let c = ensure_slot(url);
+    state_value(&ensure_slot(url))
+}
+
+/// Only pre-registration may create a new subscription slot. The drive loop
+/// never looks up or creates a replacement for its own dialed client.
+pub(crate) fn state_value(c: &ClientState) -> Value {
+    let url = &c.url;
     let mut m = indexmap::IndexMap::new();
     m.insert("url".to_string(), Value::Str(url.to_string().into()));
     m.insert("__ws_generation".to_string(), Value::Int(c.generation));

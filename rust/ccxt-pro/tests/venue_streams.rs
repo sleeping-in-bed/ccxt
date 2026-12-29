@@ -296,3 +296,349 @@ async fn unchanged_control_ping() {
     }
     drop_client(&url);
 }
+
+// MEXC contract JSON frames. Exercise the same dynamic dispatch as the gateway,
+// including conversion to typed results and back to a Value before stripping info.
+mod mexc_contract {
+    use super::*;
+    use ccxt_pro::{runtime::call_typed, ExchangeBase};
+
+    const TS: i64 = 1_781_768_636_372;
+    const FIRST: i64 = 17_517_861_972;
+    const SECOND: i64 = 17_517_861_973;
+    const ORDER: i64 = 265_307_163_526_610_432;
+
+    async fn fixture() -> (TcpListener, String, Mexc) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let ex = Mexc::new(Value::from(json!({
+            "apiKey":"loopback", "secret":"mock-only",
+            "urls":{"api":{"ws":{"swap":url,"spot":url}}},
+            "options":{"defaultType":"swap"},
+            "markets":[
+                {"symbol":SYMBOL,"id":"BTC_USDT","base":"BTC","quote":"USDT","settle":"USDT",
+                 "type":"swap","swap":true,"contract":true,"linear":true,"contractSize":0.0001},
+                {"symbol":"ETH/USDT:USDT","id":"ETH_USDT","base":"ETH","quote":"USDT","settle":"USDT",
+                 "type":"swap","swap":true,"contract":true,"linear":true,"contractSize":0.01}
+            ]
+        })));
+        assert_eq!(
+            ex.urls["api"].at("ws").at("swap").as_str(),
+            Some(url.as_str())
+        );
+        assert!(ex.markets.as_ref().unwrap().contains_key(SYMBOL));
+        (listener, url, ex)
+    }
+
+    async fn watch(ex: &mut Mexc, method: &str, scope: Json) -> ccxt_pro::Result<Json> {
+        let args = [
+            Value::from(scope),
+            Value::Null,
+            Value::Null,
+            Value::from(json!({})),
+        ];
+        let reply = io(call_typed(ex.call_dynamic(method, &args))).await?;
+        assert!(
+            ex.internals.dynamic_dispatch_miss.is_none(),
+            "{method} missing"
+        );
+        Ok(Json::from(reply))
+    }
+
+    async fn push(peer: &mut Peer, data: Json) {
+        peer.send(Message::Text(data.to_string())).await.unwrap();
+    }
+
+    async fn request(listener: &TcpListener) -> (Peer, Json) {
+        let (tcp, _) = io(listener.accept()).await.unwrap();
+        tcp.set_nodelay(true).unwrap();
+        let mut peer = io(accept_async(tcp)).await.unwrap();
+        let sub: Json =
+            ccxt_pro::serde_json::from_str(frame(&mut peer).await.to_text().unwrap()).unwrap();
+        (peer, sub)
+    }
+
+    async fn subscribe(listener: &TcpListener, private: bool) -> Peer {
+        let (mut peer, sub) = request(listener).await;
+        if private {
+            assert_eq!(sub["method"], "login");
+            assert_eq!(sub["param"]["apiKey"], "loopback");
+            assert_eq!(sub["param"]["signature"].as_str().unwrap().len(), 64);
+            assert_ne!(sub["param"]["subscribe"], false);
+            push(
+                &mut peer,
+                json!({"channel":"rs.login","data":"success","ts":TS}),
+            )
+            .await;
+        } else {
+            assert_eq!(sub["method"], "sub.deal");
+            assert_eq!(sub["param"]["symbol"], "BTC_USDT");
+        }
+        peer
+    }
+
+    fn deal(id: Json) -> Json {
+        json!({"p":64410.3, "v":5, "T":2, "O":3, "M":1, "t":TS, "i":id})
+    }
+
+    fn deals(rows: Json) -> Json {
+        json!({"channel":"push.deal","symbol":"BTC_USDT","ts":TS,"data":rows})
+    }
+
+    fn fill(id: Json) -> Json {
+        json!({"channel":"push.personal.order.deal","ts":TS,"data":{
+            "symbol":"BTC_USDT","id":id,"orderId":ORDER,"side":4,"vol":5,"price":64410.3,
+            "feeCurrency":"USDT","fee":0.225,"timestamp":TS,"positionMode":1,"isTaker":true
+        }})
+    }
+
+    fn check_trade(row: &Json, id: i64, field: &str) {
+        assert_eq!(row["id"], id.to_string(), "{row}");
+        assert_eq!(
+            row["info"][field].to_string().trim_matches('"'),
+            id.to_string()
+        );
+        assert_eq!(row["symbol"], SYMBOL);
+        assert_eq!(row["timestamp"], TS);
+        assert_eq!(row["side"], "sell");
+        assert_eq!(row["price"], 64410.3);
+        assert_eq!(row["amount"], 5.0);
+    }
+
+    #[tokio::test]
+    async fn public_trade_ids_survive_replay() {
+        let (listener, url, mut ex) = fixture().await;
+        let batch = deals(json!([deal(json!(FIRST.to_string())), deal(json!(SECOND))]));
+        let (reply, mut peer) =
+            tokio::join!(watch(&mut ex, "watch_trades", json!(SYMBOL)), async {
+                let mut peer = subscribe(&listener, false).await;
+                push(&mut peer, batch.clone()).await;
+                peer
+            });
+        let rows = reply.unwrap();
+        assert_eq!(rows.as_array().unwrap().len(), 2);
+        check_trade(&rows[0], FIRST, "i");
+        check_trade(&rows[1], SECOND, "i");
+        // A complete replay must not resolve a newUpdates waiter. An actual
+        // correction for the same id must still be delivered and replace it.
+        push(&mut peer, batch.clone()).await;
+        let mut correction = batch["data"][1].clone();
+        correction["v"] = json!(6);
+        push(&mut peer, deals(json!([correction]))).await;
+        let update = watch(&mut ex, "watch_trades", json!(SYMBOL)).await.unwrap();
+        assert_eq!(ex.trades[SYMBOL].size(), 2);
+        assert_eq!(update.as_array().unwrap().len(), 1);
+        assert_eq!(update[0]["id"], SECOND.to_string());
+        assert_eq!(update[0]["amount"], 6.0);
+        assert_eq!(
+            ex.trades[SYMBOL].row(0).at("id").as_str(),
+            Some("17517861972")
+        );
+        // No partial append if a malformed row follows a valid one.
+        push(
+            &mut peer,
+            deals(json!([deal(json!(SECOND + 1)), deal(Json::Null)])),
+        )
+        .await;
+        let err = watch(&mut ex, "watch_trades", json!(SYMBOL))
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("trade id"), "{err}");
+        assert_eq!(ex.trades[SYMBOL].size(), 2);
+        drop_client(&url);
+    }
+
+    #[tokio::test]
+    async fn private_fill_ids_are_neither_order_ids_nor_synthetic() {
+        let (listener, url, mut ex) = fixture().await;
+        let (reply, mut peer) =
+            tokio::join!(watch(&mut ex, "watch_my_trades", Json::Null), async {
+                let mut peer = subscribe(&listener, true).await;
+                push(&mut peer, fill(json!(FIRST))).await;
+                peer
+            });
+        let rows = reply.unwrap();
+        assert_eq!(rows.as_array().unwrap().len(), 1);
+        check_trade(&rows[0], FIRST, "id");
+        assert_eq!(rows[0]["order"], ORDER.to_string());
+        push(&mut peer, fill(json!(SECOND))).await;
+        let second = watch(&mut ex, "watch_my_trades", Json::Null).await.unwrap();
+        check_trade(&second[0], SECOND, "id");
+        push(&mut peer, fill(json!(FIRST))).await;
+        push(&mut peer, fill(json!(SECOND))).await;
+        let mut corrected = fill(json!(SECOND));
+        corrected["data"]["fee"] = json!(0.25);
+        push(&mut peer, corrected).await;
+        let update = watch(&mut ex, "watch_my_trades", Json::Null).await.unwrap();
+        assert_eq!(update[0]["id"], SECOND.to_string());
+        assert_eq!(update[0]["fee"]["cost"], 0.25);
+        let cache = ex.myTrades.as_ref().unwrap();
+        assert_eq!(cache.size(), 2);
+        assert_eq!(cache.row(0).at("id").as_str(), Some("17517861972"));
+        push(&mut peer, fill(Json::Null)).await;
+        let err = watch(&mut ex, "watch_my_trades", Json::Null)
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("trade id"), "{err}");
+        assert_eq!(ex.myTrades.as_ref().unwrap().size(), 2);
+        // The shared REST parser must not reconstruct a private fill id from
+        // timestamp/price/quantity when history repair lacks the original id.
+        let mut missing = fill(Json::Null)["data"].clone();
+        missing.as_object_mut().unwrap().remove("id");
+        let Value::Dict(raw) = Value::from(missing) else {
+            unreachable!()
+        };
+        let parsed = ex.parent.parse_trade(raw, None);
+        assert_eq!(parsed["id"], Value::Null);
+        drop_client(&url);
+    }
+
+    fn position(side: i64, version: i64, size: i64) -> Json {
+        json!({"channel":"push.personal.position","ts":TS+version,"data":{
+            "symbol":"BTC_USDT","positionId":ORDER+side,"positionType":side,"openType":1,
+            "state":if size == 0 {3} else {1},"holdVol":size,"openAvgPrice":45000.5,
+            "pnl":100.5,"im":2250.025,"leverage":20,"updateTime":TS+version,"version":version
+        }})
+    }
+
+    #[tokio::test]
+    async fn login_failure_never_publishes_private_data() {
+        for method in ["watch_my_trades", "watch_positions"] {
+            let (listener, url, mut ex) = fixture().await;
+            let (reply, _peer) = tokio::join!(watch(&mut ex, method, Json::Null), async {
+                let (mut peer, request) = request(&listener).await;
+                assert_eq!(request["method"], "login");
+                push(&mut peer, position(1, 1, 5)).await;
+                push(&mut peer, fill(json!(FIRST))).await;
+                push(
+                    &mut peer,
+                    json!({"channel":"rs.error","data":"login failed","ts":TS}),
+                )
+                .await;
+                peer
+            });
+            let error = reply.unwrap_err();
+            assert!(error.is("AuthenticationError"), "{error}");
+            assert!(ex.positions.is_none() && ex.myTrades.is_none());
+            drop_client(&url);
+        }
+    }
+
+    #[tokio::test]
+    async fn fills_and_positions_share_one_login_without_overwriting_filters() {
+        let (listener, url, mut ex) = fixture().await;
+        let (first, mut peer) =
+            tokio::join!(watch(&mut ex, "watch_my_trades", json!(SYMBOL)), async {
+                let mut peer = subscribe(&listener, true).await;
+                push(&mut peer, fill(json!(FIRST))).await;
+                peer
+            });
+        check_trade(&first.unwrap()[0], FIRST, "id");
+        push(&mut peer, position(1, 1, 8)).await;
+        let positions = watch(&mut ex, "watch_positions", Json::Null).await.unwrap();
+        assert_eq!(positions[0]["contracts"], 8.0);
+        push(&mut peer, fill(json!(SECOND))).await;
+        let second = watch(&mut ex, "watch_my_trades", Json::Null).await.unwrap();
+        check_trade(second.as_array().unwrap().last().unwrap(), SECOND, "id");
+        // No second login or personal.filter may precede the control pong.
+        barrier(&mut peer).await;
+        drop_client(&url);
+    }
+
+    #[tokio::test]
+    async fn positions_only_from_authenticated_deltas_and_fresh_after_reconnect() {
+        let (listener, url, mut ex) = fixture().await;
+        assert_eq!(ex.has["watchPositions"], Value::Bool(true));
+        let (reply, mut peer) =
+            tokio::join!(watch(&mut ex, "watch_positions", Json::Null), async {
+                let mut peer = subscribe(&listener, true).await;
+                push(
+                    &mut peer,
+                    json!({"channel":"push.personal.position","data":[]}),
+                )
+                .await;
+                push(&mut peer, position(1, 1, 10)).await;
+                peer
+            });
+        let rows = reply.unwrap();
+        assert_eq!(rows.as_array().unwrap().len(), 1);
+        assert_eq!(rows[0]["id"], (ORDER + 1).to_string());
+        assert_eq!(rows[0]["symbol"], SYMBOL);
+        assert_eq!(rows[0]["timestamp"], TS + 1);
+        assert_eq!(rows[0]["unrealizedPnl"], 100.5);
+        assert_eq!(rows[0]["side"], "long");
+        assert_eq!(rows[0]["contracts"], 10.0);
+        for (side, version, size, direction) in
+            [(2, 1, 3, "short"), (1, 2, 4, "long"), (1, 3, 0, "long")]
+        {
+            push(&mut peer, position(side, version, size)).await;
+            let delta = watch(&mut ex, "watch_positions", Json::Null).await.unwrap();
+            assert_eq!(delta.as_array().unwrap().len(), 1);
+            assert_eq!(delta[0]["contracts"], size as f64);
+            assert_eq!(delta[0]["side"], direction);
+            assert_eq!(delta[0]["info"]["version"], version);
+            assert_eq!(ex.positions.as_ref().unwrap().size(), 2);
+        }
+        // A delayed pre-close update must not resurrect a closed position,
+        // even if it has the same millisecond as the close.
+        let mut stale = position(1, 2, 4);
+        stale["data"]["updateTime"] = json!(TS + 3);
+        push(&mut peer, stale).await;
+        push(&mut peer, position(1, 1, 10)).await;
+        push(&mut peer, position(2, 4, 2)).await;
+        let next = watch(&mut ex, "watch_positions", Json::Null).await.unwrap();
+        assert_eq!(next[0]["side"], "short");
+        assert_eq!(next[0]["contracts"], 2.0);
+        // Suspend the consumer after registering the watch. Let the socket
+        // queue one last frame and close before the consumer resumes. Reading
+        // this backlog must not create a phantom replacement for the URL.
+        {
+            let pending = watch(&mut ex, "watch_positions", Json::Null);
+            tokio::pin!(pending);
+            assert!(futures::poll!(pending.as_mut()).is_pending());
+            assert!(get_client(&url).unwrap().has_pending_futures());
+            push(&mut peer, position(2, 5, 1)).await;
+            peer.close(None).await.unwrap();
+            io(async {
+                while get_client(&url).is_some() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await;
+            let err = pending.await.unwrap_err();
+            assert!(err.is("NetworkError"), "{err}");
+        }
+        assert!(get_client(&url).is_none());
+        ex.newUpdates = Value::Bool(false);
+        let (reply, mut peer) =
+            tokio::join!(watch(&mut ex, "watch_positions", Json::Null), async {
+                let mut peer = subscribe(&listener, true).await;
+                push(&mut peer, position(1, 4, 8)).await;
+                peer
+            });
+        let fresh = reply.unwrap();
+        assert_eq!(
+            fresh.as_array().unwrap().len(),
+            1,
+            "pre-disconnect short leaked"
+        );
+        assert_eq!(fresh[0]["contracts"], 8.0);
+        assert_eq!(ex.positions.as_ref().unwrap().size(), 1);
+        let mut eth = position(1, 5, 9);
+        eth["data"]["symbol"] = json!("ETH_USDT");
+        push(&mut peer, eth).await;
+        push(&mut peer, position(1, 6, 7)).await;
+        let filtered = watch(&mut ex, "watch_positions", json!([SYMBOL]))
+            .await
+            .unwrap();
+        assert_eq!(filtered.as_array().unwrap().len(), 1);
+        assert_eq!(filtered[0]["contracts"], 7.0);
+        // A completed global watch must not have been resolved again while
+        // only the symbol-specific watch was waiting.
+        ex.newUpdates = Value::Bool(true);
+        push(&mut peer, position(1, 7, 6)).await;
+        let latest = watch(&mut ex, "watch_positions", Json::Null).await.unwrap();
+        assert_eq!(latest[0]["contracts"], 6.0);
+        drop_client(&url);
+    }
+}
