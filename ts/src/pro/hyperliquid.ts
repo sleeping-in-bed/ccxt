@@ -1583,13 +1583,9 @@ export default class hyperliquid extends hyperliquidRest {
         const cache = this.positions;
         const data = this.safeDict (message, 'data', {});
         const clearinghouseState = this.safeDict (data, 'clearinghouseState', {});
-        const newPositions: Position[] = [];
-        const rawPositions: Dict[] = this.safeList (clearinghouseState, 'assetPositions', []);
-        for (let i = 0; i < rawPositions.length; i++) {
-            const rawPosition = rawPositions[i];
-            const position = this.parsePosition (rawPosition);
-            newPositions.push (position);
-            cache.append (position);
+        const newPositions: Position[] = this.parseClearinghousePositions (clearinghouseState);
+        for (let i = 0; i < newPositions.length; i++) {
+            cache.append (newPositions[i]);
         }
         const baseMessageHash = 'clearinghouseState::positions';
         const messageHashes: string[] = this.findMessageHashes (client, baseMessageHash);

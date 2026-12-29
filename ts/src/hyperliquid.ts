@@ -4295,13 +4295,34 @@ export default class hyperliquid extends Exchange {
         //         "withdrawable": "100.0"
         //     }
         //
-        const data: Dict[] = this.safeList (response, 'assetPositions', []);
-        const result: List = [];
+        const result = this.parseClearinghousePositions (response as Dict);
+        return this.filterByArrayPositions (result, 'symbol', symbolsNormalized);
+    }
+
+    /**
+     * @ignore
+     * @method
+     * @name hyperliquid#parseClearinghousePositions
+     * @description parse all positions with the exchange account snapshot time when supplied
+     * @see https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint/perpetuals#retrieve-users-perpetuals-account-summary
+     * @param {object} state clearinghouseState from the info endpoint or the stream
+     * @returns {object[]} a list of [position structures]{@link https://docs.ccxt.com/?id=position-structure}
+     */
+    parseClearinghousePositions (state: Dict): Position[] {
+        // The exchange stamps the entire account snapshot, not each asset.
+        // Leave opening time and the original position payload untouched.
+        const time = this.safeInteger (state, 'time');
+        const validTime = (time !== undefined) && (time > 0) && (this.numberToString (time) === this.safeString (state, 'time'));
+        const data: Dict[] = this.safeList (state, 'assetPositions', []);
+        const result: Position[] = [];
         for (let i = 0; i < data.length; i++) {
-            const parsedPosition = this.parsePosition (this.safeDict (data, i, {}));
+            const parsedPosition = this.parsePosition (data[i]);
+            if (validTime) {
+                parsedPosition['lastUpdateTimestamp'] = time;
+            }
             result.push (parsedPosition);
         }
-        return this.filterByArrayPositions (result, 'symbol', symbolsNormalized);
+        return result;
     }
 
     override parsePosition (position: Dict, market: Market = undefined): Position {

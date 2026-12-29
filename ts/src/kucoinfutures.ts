@@ -2,8 +2,8 @@
 //  ---------------------------------------------------------------------------
 
 import kucoin from './abstract/kucoinfutures.js';
-import { BadRequest } from './base/errors.js';
-import type { Dict, Str, Strings, TransferEntry, Tickers } from './base/types.js';
+import { BadRequest, BadResponse } from './base/errors.js';
+import type { Dict, PositionModeInfo, Str, Strings, TransferEntry, Tickers } from './base/types.js';
 
 //  ---------------------------------------------------------------------------
 
@@ -41,6 +41,29 @@ export default class kucoinfutures extends kucoin {
                 'defaultAccountType': 'contract',
             },
         });
+    }
+
+    /**
+     * @method
+     * @name kucoinfutures#fetchPositionMode
+     * @description fetch the current classic futures account mode and reject missing or unknown values
+     * @see https://www.kucoin.com/docs-new/rest/futures-trading/positions/get-position-mode
+     * @param {string} [symbol] not used by kucoinfutures.fetchPositionMode
+     * @param {object} [params] extra parameters specific to the exchange API endpoint
+     * @returns {object} current [position mode]{@link https://docs.ccxt.com/?id=position-mode}
+     */
+    override async fetchPositionMode (symbol: Str = undefined, params: Dict = {}): Promise<PositionModeInfo> {
+        const response = await this.futuresPrivateGetPositionGetPositionMode (params);
+        const data = this.safeDict (response, 'data', {});
+        const mode = this.safeString (data, 'positionMode');
+        // A missing or unknown mode is not evidence of a one-way account.
+        if ((mode !== '0') && (mode !== '1')) {
+            throw new BadResponse (this.id + ' fetchPositionMode() requires an explicit positionMode');
+        }
+        return {
+            'info': data,
+            'hedged': mode === '1',
+        };
     }
 
     /**

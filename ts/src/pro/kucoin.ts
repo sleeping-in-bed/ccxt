@@ -2956,7 +2956,7 @@ export default class kucoin extends kucoinRest {
      * @method
      * @name kucoin#watchPositions
      * @see https://www.kucoin.com/docs-new/3470233w0
-     * @description watch all open positions
+     * @description watch open positions and leave hedged undefined when an update omits positionSide
      * @param {string[]} [symbols] list of unified market symbols
      * @param {int} [since] the earliest time in ms to fetch positions for
      * @param {int} [limit] the maximum number of positions to retrieve
@@ -2970,7 +2970,7 @@ export default class kucoin extends kucoinRest {
         }
         const uta = await this.isUTAEnabled ();
         const [ utaOption, paramsUta ] = this.handleOptionBoolAndParams (params, 'watchPositions', 'uta', uta);
-        let tradeType: Str = 'TRADE';
+        let tradeType: Str = 'FUTURES';
         if (utaOption) {
             tradeType = 'UNIFIED';
         }
@@ -3229,17 +3229,9 @@ export default class kucoin extends kucoinRest {
         const marketId = this.safeString (data, 's');
         const symbol = this.safeSymbol (marketId);
         const cache = this.positions;
-        const currentPosition = this.getCurrentPosition (symbol);
-        const newPosition: Dict = this.parseWsUtaPosition (data);
-        const updates: Dict = {};
-        const keys = Object.keys (newPosition);
-        for (let i = 0; i < keys.length; i++) {
-            const key = keys[i];
-            if (newPosition[key] !== undefined) {
-                updates[key] = newPosition[key];
-            }
-        }
-        const position = this.extend (currentPosition, updates);
+        // A symbol can have two legs. Do not fill in missing mode, price
+        // or version from the first cached position for this symbol.
+        const position = this.parseWsUtaPosition (data);
         cache.append (position);
         const messageHash = 'positions';
         const symbolMessageHash = messageHash + ':' + symbol;
@@ -3277,9 +3269,23 @@ export default class kucoin extends kucoinRest {
         const timestamp = this.safeIntegerProduct (position, 'O', 0.000001);
         const amountString = this.safeString (position, 'q');
         const size = Precise.stringAbs (amountString);
-        let side: Str = 'short';
-        if (Precise.stringGt (amountString, '0')) {
-            side = 'long';
+        const positionSide = this.safeString (position, 'positionSide');
+        let hedged: Bool = undefined;
+        if (positionSide === 'BOTH') {
+            hedged = false;
+        } else if ((positionSide === 'LONG') || (positionSide === 'SHORT')) {
+            hedged = true;
+        }
+        // Signed size proves direction, not the account's position mode.
+        let side: Str = undefined;
+        if (amountString !== undefined) {
+            if (Precise.stringGt (amountString, '0')) {
+                side = 'long';
+            } else if (Precise.stringLt (amountString, '0')) {
+                side = 'short';
+            } else if (hedged === true) {
+                side = this.safeStringLower (position, 'positionSide');
+            }
         }
         return this.safePosition ({
             'info': position,
@@ -3305,6 +3311,7 @@ export default class kucoin extends kucoinRest {
             'lastPrice': undefined,
             'collateral': undefined,
             'marginMode': this.safeStringLower (position, 'mM'),
+            'hedged': hedged,
             'side': side,
             'percentage': undefined,
             'stopLossPrice': undefined,
