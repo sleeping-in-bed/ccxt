@@ -3016,23 +3016,27 @@ export default class kucoin extends kucoinRest {
     }
 
     setPositionsCache (client: Client, uta: boolean): void {
-        if (!(this.isEmpty (this.positions))) {
-            return;
-        }
         const fetchPositionsSnapshot: Bool = this.handleOption ('watchPositions', 'fetchPositionsSnapshot', false);
         if (fetchPositionsSnapshot === true) {
             const messageHash = 'fetchPositionsSnapshot';
             if (!(messageHash in client.futures)) {
+                // A new client has no snapshot marker. Discard positions closed while offline.
+                this.positions = undefined;
                 client.future (messageHash);
                 this.spawn (this.loadPositionsSnapshot, client, messageHash, uta);
             }
-        } else {
+        } else if (this.positions === undefined) {
             this.positions = new ArrayCacheBySymbolById ();
         }
     }
 
     async loadPositionsSnapshot (client: Client, messageHash: string, uta: boolean): Promise<void> {
         const positions: Position[] = await this.fetchPositions (undefined, { 'uta': uta });
+        // A late REST response must not replace the next connection's cache.
+        const clients: Client[] = Object.values (this.clients);
+        if (!this.inArray (client, clients)) {
+            return;
+        }
         this.positions = new ArrayCacheBySymbolById ();
         const cache = this.positions;
         for (let i = 0; i < positions.length; i++) {
@@ -3239,8 +3243,10 @@ export default class kucoin extends kucoinRest {
         cache.append (position);
         const messageHash = 'positions';
         const symbolMessageHash = messageHash + ':' + symbol;
-        client.resolve (this.positions, messageHash);
-        client.resolve (this.positions, symbolMessageHash);
+        // watchPositions reads the full cache itself when newUpdates is false.
+        // Its subscription result is the changed row, not the cache handle.
+        client.resolve ([ position ], messageHash);
+        client.resolve ([ position ], symbolMessageHash);
     }
 
     parseWsUtaPosition (position: Dict, market: Market = undefined): Dict {

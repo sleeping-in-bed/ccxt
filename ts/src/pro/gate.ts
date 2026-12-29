@@ -1643,7 +1643,8 @@ export default class gate extends gateRest {
         const fetchPositionsSnapshot: Bool = this.handleOption ('watchPositions', 'fetchPositionsSnapshot', true);
         const awaitPositionsSnapshot: Bool = this.handleOption ('watchPositions', 'awaitPositionsSnapshot', true);
         if ((fetchPositionsSnapshot === true) && (awaitPositionsSnapshot === true) && !(type in this.positionsByType)) {
-            return await client.future (type + ':fetchPositionsSnapshot');
+            const snapshot = await client.future (type + ':fetchPositionsSnapshot');
+            return this.filterBySymbolsSinceLimit (snapshot, symbolsNormalized, since, limit, true);
         }
         const positions = await this.subscribePrivate (url, messageHash, payload, channel, query, true);
         if (this.newUpdates) {
@@ -1654,23 +1655,27 @@ export default class gate extends gateRest {
     }
 
     setPositionsCache (client: Client, type: string, symbols: Strings = undefined): void {
-        if (type in this.positionsByType) {
-            return;
-        }
         const fetchPositionsSnapshot: Bool = this.handleOption ('watchPositions', 'fetchPositionsSnapshot', false);
         if (fetchPositionsSnapshot === true) {
             const messageHash = type + ':fetchPositionsSnapshot';
             if (!(messageHash in client.futures)) {
+                // A new client has no snapshot marker. Discard positions closed while offline.
+                delete this.positionsByType[type];
                 client.future (messageHash);
                 this.spawn (this.loadPositionsSnapshot, client, messageHash, type);
             }
-        } else {
+        } else if (!(type in this.positionsByType)) {
             this.positionsByType[type] = new ArrayCacheBySymbolBySide ();
         }
     }
 
     async loadPositionsSnapshot (client: Client, messageHash: string, type: string): Promise<void> {
         const positions: Position[] = await this.fetchPositions (undefined, { 'type': type });
+        // A late REST response must not replace the next connection's cache.
+        const clients: Client[] = Object.values (this.clients);
+        if (!this.inArray (client, clients)) {
+            return;
+        }
         const cache = new ArrayCacheBySymbolBySide ();
         this.positionsByType[type] = cache;
         for (let i = 0; i < positions.length; i++) {

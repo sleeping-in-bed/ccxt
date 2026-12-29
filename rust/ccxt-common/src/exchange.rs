@@ -147,6 +147,7 @@ fn now_ms() -> i64 {
 }
 
 pub struct Internals {
+    pub position_sockets: crate::pro::ws_client::PositionSockets,
     pub http_client:    Option<reqwest::Client>,
     /// `validateServerSsl` the cached `http_client` was built with, so a later flip rebuilds it.
     pub http_client_validates_ssl: bool,
@@ -314,6 +315,7 @@ impl Clone for Internals {
 impl Default for Internals {
     fn default() -> Self {
         Self {
+            position_sockets: Default::default(),
             http_client:      None,
             http_client_validates_ssl: true,
             describe_cb:      None,
@@ -1716,8 +1718,10 @@ pub trait ExchangeRuntime: crate::exchange_generated::ExchangeBase {
         // Run the bootstrap after connecting (deltas queue on the socket)
         // but before waiting for frames. A quiet socket has no frame to wake us.
         for (hash, args) in snapshots {
-            self.dispatch_to_derived("load_positions_snapshot", &args).await;
-            if !client.finish_position_snapshot(hash) {
+            // A direct dispatch has no recursion guard to strand when the
+            // caller cancels a pending REST request. Retry on the next watch.
+            self.call_dynamic("load_positions_snapshot", &args).await;
+            if !client.finish_position_snapshot(hash, &hashes) {
                 panic!("[NetworkError] position snapshot did not resolve on the original socket");
             }
         }

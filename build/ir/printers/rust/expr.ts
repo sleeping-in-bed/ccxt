@@ -23,7 +23,7 @@ import {
     type BaseArgKind,
     type BaseCallSpec,
 } from './contracts.js';
-import { exchangeField, freshTmp, lookupVarTy, type RustMethodContext } from './context.js';
+import { drivesPositionSnapshot, exchangeField, freshTmp, lookupVarTy, type RustMethodContext } from './context.js';
 import {
     coerce,
     escapeRustString,
@@ -1244,9 +1244,9 @@ function printMethodCall(ctx: RustMethodContext, expr: Extract<IRExpr, { kind: '
         }
         if (m === 'future') {
             const h = args[0] ? toIntoValueArg(args[0]) : 'Value::Null';
-            // Binance schedules the REST snapshot on this socket's drive loop.
+            // The venue schedules the REST snapshot on this socket's drive loop.
             // Waiting on a bare Flight here never runs the queued producer.
-            if (awaited && ctx.isWs && ctx.parentExchangeId === 'binance' && ctx.method.name === 'watchPositions' && args[0]) {
+            if (awaited && drivesPositionSnapshot(ctx) && ctx.method.name === 'watchPositions' && args[0]) {
                 return typed(`{ let __hash = ${coerce(args[0], 'String')}; self.watch(${handle}.url().as_deref(), Some(__hash.as_str()), Value::Null, __hash.strip_suffix(":fetchPositionsSnapshot"), Value::Null).await }`, 'Value');
             }
             return typed(`${handle}.future(${h})`, 'Flight');
@@ -2059,7 +2059,7 @@ function printThisMethodCall(ctx: RustMethodContext, expr: Extract<IRExpr, { kin
 
     const args = expr.args.map((a, idx) => printCallArg(a, idx));
 
-    if (ctx.isWs && ctx.parentExchangeId === 'binance') {
+    if (drivesPositionSnapshot(ctx)) {
         if (m === 'spawn' && ctx.method.name === 'setPositionsCache'
             && expr.args[0]?.kind === 'propGet' && expr.args[0].prop === 'loadPositionsSnapshot') {
             // Keep the task with the socket, not with the current Tokio worker.

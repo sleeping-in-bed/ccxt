@@ -1291,23 +1291,27 @@ export default class bingx extends bingxRest {
     }
 
     setPositionsCache (client: Client, type: string, symbols: Strings = undefined): void {
-        if (this.positions !== undefined) {
-            return;
-        }
         const fetchPositionsSnapshot: Bool = this.handleOption ('watchPositions', 'fetchPositionsSnapshot', true);
         if (fetchPositionsSnapshot === true) {
             const messageHash = type + ':fetchPositionsSnapshot';
             if (!(messageHash in client.futures)) {
+                // A new client has no snapshot marker. Discard positions closed while offline.
+                this.positions = undefined;
                 client.future (messageHash);
                 this.spawn (this.loadPositionsSnapshot, client, messageHash, type);
             }
-        } else {
+        } else if (this.positions === undefined) {
             this.positions = new ArrayCacheBySymbolBySide ();
         }
     }
 
     async loadPositionsSnapshot (client: Client, messageHash: string, type: string): Promise<void> {
         const positions: Position[] = await this.fetchPositions (undefined, { 'type': type, 'subType': 'linear' });
+        // A late REST response must not replace the next connection's cache.
+        const clients: Client[] = Object.values (this.clients);
+        if (!this.inArray (client, clients)) {
+            return;
+        }
         this.positions = new ArrayCacheBySymbolBySide ();
         const cache = this.positions;
         for (let i = 0; i < positions.length; i++) {

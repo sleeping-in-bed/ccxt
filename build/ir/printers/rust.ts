@@ -25,7 +25,7 @@ import {
     tsReturnToRustResultType,
     type NonUnifiedMethodSig,
 } from './rust/contracts.js';
-import type { RustMethodContext } from './rust/context.js';
+import { drivesPositionSnapshot, type RustMethodContext } from './rust/context.js';
 import { isNullLit, printExpr } from './rust/expr.js';
 import { printStmts, readsIndexedRow } from './rust/stmt.js';
 import {
@@ -512,7 +512,11 @@ export class RustPrinter implements IRPrinter {
                     lines.push(`        ${s.prologueBind}`);
                 }
             }
-            if (m.isAsync) {
+            const scopePositions = m.name === 'watchPositions' && drivesPositionSnapshot(ctx);
+            if (scopePositions) {
+                lines.push('        let scope = self.internals.position_sockets.scope();');
+                lines.push('        Ok(crate::types::FromRaw::from_raw(crate::runtime::call_typed(scope.run(async move {');
+            } else if (m.isAsync) {
                 lines.push('        Ok(crate::types::FromRaw::from_raw(crate::runtime::call_typed(async move {');
             } else {
                 lines.push('        Ok(crate::types::FromRaw::from_raw(futures::FutureExt::now_or_never(crate::runtime::call_typed(async move {');
@@ -523,7 +527,7 @@ export class RustPrinter implements IRPrinter {
                 lines.push('            Value::Null');
             }
             if (m.isAsync) {
-                lines.push('        }).await?))');
+                lines.push(scopePositions ? '        })).await?))' : '        }).await?))');
             } else {
                 lines.push('        })).expect("sync method must not suspend")?))');
             }

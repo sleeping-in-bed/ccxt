@@ -12,6 +12,12 @@ export interface RustBaseContext {
     fallible: boolean;
 }
 
+// These venues bootstrap watchPositions with a REST coroutine scheduled by setPositionsCache.
+// KuCoin Futures inherits the KuCoin Pro implementation.
+export function drivesPositionSnapshot(ctx: RustMethodContext): boolean {
+    return ctx.isWs && ['binance', 'bybit', 'aster', 'gate', 'kucoin', 'bingx'].includes(ctx.parentExchangeId);
+}
+
 export function exchangeField(ctx: RustMethodContext, name: string, write = false) {
     if (ctx.base && name === 'features') return { rustField: name, kind: 'value' as const };
     const field = EXCHANGE_FIELDS[name];

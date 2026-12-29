@@ -88,7 +88,7 @@ type LocalNode = IRStmt | IRExpr;
 
 // Visit executable IR, including expressions inside entries, cases and loop updates.
 // Never print ahead: the RHS may reference locals not yet in ctx.vars.
-function everyNode(value: IRNode | readonly IRStmt[] | undefined, test: (node: LocalNode, parent?: LocalNode) => boolean, parent?: LocalNode): boolean {
+function everyNode(value: IRNode | readonly IRNode[] | undefined, test: (node: LocalNode, parent?: LocalNode) => boolean, parent?: LocalNode): boolean {
     if (!value) return true;
     let curParent: IRNode | undefined = parent;
     const check = (node: IRNode): boolean => {

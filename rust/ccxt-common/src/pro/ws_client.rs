@@ -12,7 +12,7 @@
 //! Ownership model (why this is a global registry, not a field on `Exchange`):
 //! the base `watch()` borrows `&mut self` to drive `handle_message`, which
 //! itself needs the client. Keeping the connection + futures in a process-wide
-//! registry keyed by URL keeps it disjoint from the `&mut Exchange` borrow, so
+//! registry keyed by scope and URL keeps it disjoint from the `&mut Exchange` borrow, so
 //! the drive loop can read the next frame and call `handle_message` without
 //! aliasing. The registry has ONE owner thread: every other task hands it a
 //! job over a channel and waits for the reply, so no client field is shared and
@@ -37,6 +37,7 @@ use crate::pro::cache::OhlcvTick;
 /// the wakeup channel its waiters await.
 pub struct ClientState {
     pub url: String,
+    scope: SocketScope,
     // Unlike the URL, this changes on a reconnect with the same listen key.
     generation: i64,
     /// Bumped by the owner on every observable state change.
@@ -141,7 +142,49 @@ struct FlightSlot {
 #[derive(Default)]
 struct WsClientStore {
     generation: i64,
-    clients: HashMap<String, ClientCore>,
+    clients: HashMap<(SocketScope, String), ClientCore>,
+}
+
+// Two private streams often have exactly the same endpoint. Scope the entire
+// watch (including authentication and nested handlers), without changing the
+// URL used for signing, routing or the network. Task-local state follows a
+// Future across worker migration and is restored when that Future is dropped.
+#[derive(Clone, Copy, Default, Eq, PartialEq, Hash)]
+pub struct SocketScope(u64);
+
+tokio::task_local! { static SOCKET_SCOPE: SocketScope; }
+
+impl SocketScope {
+    fn current() -> Self { SOCKET_SCOPE.try_with(|s| *s).unwrap_or_default() }
+
+    pub async fn run<F: std::future::Future>(self, f: F) -> F::Output {
+        SOCKET_SCOPE.scope(self, f).await
+    }
+
+    pub fn with<R>(self, f: impl FnOnce() -> R) -> R {
+        SOCKET_SCOPE.sync_scope(self, f)
+    }
+}
+
+#[derive(Default)]
+pub struct PositionSockets(std::sync::OnceLock<SocketScope>);
+
+impl PositionSockets {
+    pub fn scope(&self) -> SocketScope {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        *self.0.get_or_init(|| SocketScope(NEXT.fetch_add(1, Ordering::Relaxed)))
+    }
+}
+
+impl Drop for PositionSockets {
+    fn drop(&mut self) {
+        if let Some(&scope) = self.0.get() {
+            let _ = WS_CLIENTS_TX.send(Box::new(move |store| {
+                store.clients.retain(|(owner, _), _| *owner != scope);
+            }));
+        }
+    }
 }
 
 type ClientJob = Box<dyn FnOnce(&mut WsClientStore) + Send + 'static>;
@@ -289,32 +332,33 @@ fn parse_raw_binary(b: &[u8]) -> Value {
 }
 
 impl ClientState {
-    /// Read this client's core on the owner thread. The caller is the observer,
-    /// so this does not wake waiters.
+    // Late reader/keep-alive tasks may outlive their socket. Never let an old
+    // handle read, mutate or close the replacement registered at the same URL.
+    fn current<R, F>(&self, f: F) -> Option<R>
+    where
+        R: Send + 'static,
+        F: FnOnce(&mut ClientCore) -> R + Send + 'static,
+    {
+        let key = (self.scope, self.url.clone());
+        let generation = self.generation;
+        client_op(move |s| s.clients.get_mut(&key)
+            .filter(|c| c.handle.generation == generation).map(f))
+    }
+
     fn with<R, F>(&self, f: F) -> R
     where
         R: Send + 'static,
         F: FnOnce(&mut ClientCore) -> R + Send + 'static,
     {
-        let url = self.url.clone();
-        client_op(move |s| match s.clients.get_mut(&url) {
-            Some(c) => f(c),
-            None => panic!("ccxt: no ws client state for {url}"),
-        })
+        self.current(f).expect("[NetworkError] websocket replaced")
     }
 
-    /// Mutate this client's core and wake everyone waiting on it.
     fn with_mut<R, F>(&self, f: F) -> R
     where
         R: Send + 'static,
         F: FnOnce(&mut ClientCore) -> R + Send + 'static,
     {
-        let url = self.url.clone();
-        client_op(move |s| {
-            let c = match s.clients.get_mut(&url) {
-                Some(c) => c,
-                None => panic!("ccxt: no ws client state for {url}"),
-            };
+        self.with(move |c| {
             let r = f(c);
             bump(c);
             r
@@ -330,7 +374,7 @@ impl ClientState {
     }
 
     fn push_incoming(&self, v: Value) {
-        self.with_mut(move |c| c.incoming.push_back(v));
+        self.current(move |c| { c.incoming.push_back(v); bump(c); });
     }
 
     /// Await the next inbound message. `None` once the socket is closed and
@@ -439,14 +483,14 @@ impl ClientState {
 
     pub(crate) fn prepare_watch(&self, hashes: &[String]) -> HashMap<String, Vec<Value>> {
         let hs = hashes.to_vec();
-        let generation = self.generation;
+        let self_scope = self.scope;
         self.with(move |c| {
             // The socket can be replaced between spawn and watch. No WS
             // frame can resolve a REST-only snapshot hash. Do not register a
             // phantom future that would also suppress the next bootstrap.
             if let [hash] = hs.as_slice() {
-                if hash.ends_with(":fetchPositionsSnapshot")
-                    && (c.closed || c.handle.generation != generation || !c.position_snapshots.contains_key(hash))
+                if self_scope != SocketScope::default() && (hash == "fetchPositionsSnapshot" || hash.ends_with(":fetchPositionsSnapshot"))
+                    && (c.closed || !c.position_snapshots.contains_key(hash))
                 {
                     return None;
                 }
@@ -458,14 +502,16 @@ impl ClientState {
 
     /// Only the socket which queued the snapshot can retire it. TS resolves
     /// the future directly, retaining its entry as the reconnect marker.
-    pub(crate) fn finish_position_snapshot(&self, hash: String) -> bool {
-        let generation = self.generation;
+    pub(crate) fn finish_position_snapshot(&self, hash: String, waiting: &[String]) -> bool {
+        let waiting = waiting.to_vec();
         self.with(move |c| {
-            if c.closed || c.handle.generation != generation
-                || !matches!(c.flights.get(&hash), Some(FlightSlot { open: false, settled: Some(Ok(_)) }))
-            {
-                return false;
-            }
+            let Some(FlightSlot { open: false, settled: Some(Ok(snapshot)) }) = c.flights.get(&hash)
+                else { return false };
+            if c.closed { return false; }
+            // Some venues resolve the same cache under both the snapshot
+            // hash and the normal stream hash. Keep only the awaited copy,
+            // otherwise the first quiet watch after bootstrap returns again.
+            c.resolved.retain(|key, value| waiting.contains(key) || value != snapshot);
             c.position_snapshots.remove(&hash);
             c.futures.insert(hash);
             true
@@ -556,7 +602,7 @@ impl ClientState {
 
     /// Keep-alive frame straight onto the writer queue (false once it is gone).
     fn send_ping(&self) -> bool {
-        self.with(|c| c.outgoing.send(Message::Ping(Vec::new())).is_ok())
+        self.current(|c| c.outgoing.send(Message::Ping(Vec::new())).is_ok()).unwrap_or(false)
     }
 
     /// Injected inbound frame → the same queue the socket reader feeds.
@@ -595,11 +641,11 @@ impl ClientState {
     }
 
     fn is_closed(&self) -> bool {
-        self.with(|c| c.closed)
+        self.current(|c| c.closed).unwrap_or(true)
     }
 
     pub fn on_pong(&self) {
-        self.with(|c| c.last_pong_ms = now_ms());
+        self.current(|c| c.last_pong_ms = now_ms());
     }
 
     pub fn set_last_pong(&self, ts_ms: i64) {
@@ -723,7 +769,7 @@ impl ClientState {
 
 /// Get the existing client for `url`, or `None` if not yet connected.
 pub fn get_client(url: &str) -> Option<Arc<ClientState>> {
-    let u = url.to_string();
+    let u = (SocketScope::current(), url.to_string());
     client_op(move |s| {
         s.clients.get(&u).filter(|c| !c.closed).map(|c| c.handle.clone())
     })
@@ -986,9 +1032,10 @@ pub async fn ensure_client_with_options(
                 _ => {}
             }
         }
-        st.with_mut(|c| {
+        st.current(|c| {
             c.connected = false;
             c.closed = true;
+            bump(c);
         });
     });
 
@@ -1031,7 +1078,7 @@ pub fn client_field_live(url: &str, field: &str) -> Value {
 /// Get-or-create the registry slot for `url` WITHOUT connecting the socket, so
 /// `client.subscriptions` written before `watch()` connects still persist.
 fn ensure_slot(url: &str) -> Arc<ClientState> {
-    let u = url.to_string();
+    let u = (SocketScope::current(), url.to_string());
     client_op(move |s| {
         if let Some(c) = s.clients.get(&u) {
             if !c.closed {
@@ -1041,7 +1088,7 @@ fn ensure_slot(url: &str) -> Arc<ClientState> {
         let (out_tx, out_rx) = mpsc::unbounded_channel::<Message>();
         let (gen_tx, gen_rx) = watch::channel(0u64);
         s.generation += 1;
-        let handle = Arc::new(ClientState { url: u.clone(), generation: s.generation, gen_rx });
+        let handle = Arc::new(ClientState { url: u.1.clone(), scope: u.0, generation: s.generation, gen_rx });
         s.clients.insert(u.clone(), ClientCore {
             handle: handle.clone(),
             outgoing: out_tx,
@@ -1074,7 +1121,7 @@ fn ensure_slot(url: &str) -> Arc<ClientState> {
 /// the store so a handle still in flight keeps addressing its own state, but it
 /// is marked closed and no longer handed out.
 pub fn drop_client(url: &str) {
-    let u = url.to_string();
+    let u = (SocketScope::current(), url.to_string());
     client_op(move |s| {
         if let Some(c) = s.clients.get_mut(&u) {
             c.closed = true;
@@ -1212,11 +1259,11 @@ impl ClientHandle {
     }
 
     pub fn queue_position_snapshot(&self, hash: String, args: Vec<Value>) {
-        let url = self.url().expect("position snapshot client URL");
+        let key = (SocketScope::current(), self.url().expect("position snapshot client URL"));
         let mut call = vec![self.as_value(), Value::from(hash.clone())];
         call.extend(args);
         let queued = client_op(move |s| {
-            let Some(c) = s.clients.get_mut(&url) else { return false };
+            let Some(c) = s.clients.get_mut(&key) else { return false };
             if c.closed || call[0].at("__ws_generation") != &Value::Int(c.handle.generation) {
                 return false;
             }

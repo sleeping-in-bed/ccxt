@@ -27,7 +27,7 @@ fn event(amount: &str, time: i64) -> Value {
     .into()
 }
 
-fn fixture(key: &str, automatic: bool) -> (Binance, String) {
+fn fixture(key: &str, automatic: bool) -> (Binance, String, ws_client::SocketScope) {
     let mut cfg = json!({
         "enableRateLimit":false,
         "apiKey":"offline-only","secret":"offline-only",
@@ -56,8 +56,9 @@ fn fixture(key: &str, automatic: bool) -> (Binance, String) {
     ex.mock_response_by_url = json!({"leverageBracket": [], "positionRisk":risk("-1")}).into();
     let url = ex.get_private_ws_url(Some("papi".into()), Some(key.into()));
     assert!(url.starts_with("wss://offline.invalid/"));
-    ws_client::mock_setup(&url);
-    (ex, url)
+    let scope = ex.internals.position_sockets.scope();
+    scope.with(|| ws_client::mock_setup(&url));
+    (ex, url, scope)
 }
 
 const WAIT: Duration = Duration::from_secs(2);
@@ -96,7 +97,7 @@ fn check(result: Value, amount: f64) {
 
 #[tokio::test]
 async fn snapshot_then_deltas() {
-    let (mut ex, url) = fixture("default", true);
+    let (mut ex, url, scope) = fixture("default", true);
     let first = next(&mut ex).await;
     check(first, 1.);
     assert!(ex
@@ -105,35 +106,35 @@ async fn snapshot_then_deltas() {
         .unwrap()
         .contains("/papi/v1/um/positionRisk"));
     quiet(&mut ex).await;
-    ws_client::mock_inject(&url, event("-2", 1700000010000));
+    scope.with(|| ws_client::mock_inject(&url, event("-2", 1700000010000)));
     check(next(&mut ex).await, 2.);
-    ws_client::mock_inject(&url, event("0", 1700000020000));
+    scope.with(|| ws_client::mock_inject(&url, event("0", 1700000020000)));
     check(next(&mut ex).await, 0.);
-    ws_client::drop_client(&url);
+    scope.with(|| ws_client::drop_client(&url));
 }
 
 #[tokio::test]
 async fn buffered_update_follows_initial_snapshot() {
-    let (mut ex, url) = fixture("buffered", true);
-    ws_client::mock_inject(&url, event("-2", 1700000010000));
+    let (mut ex, url, scope) = fixture("buffered", true);
+    scope.with(|| ws_client::mock_inject(&url, event("-2", 1700000010000)));
     check(next(&mut ex).await, 1.);
     check(next(&mut ex).await, 2.);
     quiet(&mut ex).await;
-    ws_client::drop_client(&url);
+    scope.with(|| ws_client::drop_client(&url));
 }
 
 #[tokio::test]
 async fn manual_snapshot() {
-    let (mut ex, url) = fixture("manual", false);
+    let (mut ex, url, scope) = fixture("manual", false);
     quiet(&mut ex).await;
-    ws_client::mock_inject(&url, event("-2", 1700000010000));
+    scope.with(|| ws_client::mock_inject(&url, event("-2", 1700000010000)));
     check(next(&mut ex).await, 2.);
-    ws_client::drop_client(&url);
+    scope.with(|| ws_client::drop_client(&url));
 }
 
 #[tokio::test]
 async fn failed_snapshot_retries_on_next_watch() {
-    let (mut ex, url) = fixture("retry", true);
+    let (mut ex, url, scope) = fixture("retry", true);
     // Fail the first REST request at signing, before any response is returned.
     let key = ex.apiKey.take();
     let result = timeout(WAIT, ex.watch_positions(None, None, None, params()))
@@ -147,42 +148,43 @@ async fn failed_snapshot_retries_on_next_watch() {
     ex.apiKey = key;
     check(next(&mut ex).await, 1.);
     quiet(&mut ex).await;
-    ws_client::drop_client(&url);
+    scope.with(|| ws_client::drop_client(&url));
 }
 
 #[tokio::test]
 async fn reconnect_discards_late_snapshot_even_with_same_url() {
-    let (mut ex, url) = fixture("reconnect", true);
+    let (mut ex, url, scope) = fixture("reconnect", true);
     check(next(&mut ex).await, 1.);
-    let old = ws_client::ClientHandle::from_value(&ws_client::client_value(&url));
-    ws_client::drop_client(&url);
-    ws_client::mock_setup(&url);
+    let old = scope.with(|| ws_client::ClientHandle::from_value(&ws_client::client_value(&url)));
+    scope.with(|| ws_client::drop_client(&url));
+    scope.with(|| ws_client::mock_setup(&url));
     ex.mock_response_by_url = json!({"positionRisk":risk("-3")}).into();
     check(next(&mut ex).await, 3.);
     // Complete an old callback after the replacement connection has loaded.
     ex.mock_response_by_url = json!({"positionRisk":risk("-1")}).into();
-    ex.load_positions_snapshot(
-        old,
-        "linear:fetchPositionsSnapshot".into(),
-        "linear".into(),
-        true,
-    )
-    .await;
+    scope
+        .run(ex.load_positions_snapshot(
+            old,
+            "linear:fetchPositionsSnapshot".into(),
+            "linear".into(),
+            true,
+        ))
+        .await;
     assert_eq!(
         ex.positionsByType["linear"].row(0).at("contracts").as_f64(),
         Some(3.)
     );
     quiet(&mut ex).await;
-    ws_client::drop_client(&url);
+    scope.with(|| ws_client::drop_client(&url));
 }
 
 #[tokio::test]
 async fn reconnect_between_queue_and_watch_does_not_strand_the_waiter() {
-    let (mut ex, url) = fixture("before-drive", true);
-    let client = ws_client::ClientHandle::from_value(&ws_client::client_value(&url));
-    ex.set_positions_cache(client, "linear".into(), None, true);
-    ws_client::drop_client(&url);
-    ws_client::mock_setup(&url);
+    let (mut ex, url, scope) = fixture("before-drive", true);
+    let client = scope.with(|| ws_client::ClientHandle::from_value(&ws_client::client_value(&url)));
+    scope.with(|| ex.set_positions_cache(client, "linear".into(), None, true));
+    scope.with(|| ws_client::drop_client(&url));
+    scope.with(|| ws_client::mock_setup(&url));
     // Resume the waiting half of watch_positions on the replacement socket.
     let waiter = ex.watch(
         url.as_str(),
@@ -193,26 +195,46 @@ async fn reconnect_between_queue_and_watch_does_not_strand_the_waiter() {
     );
     let result = timeout(
         Duration::from_millis(300),
-        ccxt_pro::runtime::call_typed(waiter),
+        ccxt_pro::runtime::call_typed(scope.run(waiter)),
     )
     .await
     .expect("missing snapshot producer");
     assert!(result.unwrap_err().to_string().contains("NetworkError"));
     check(next(&mut ex).await, 1.);
-    ws_client::drop_client(&url);
+    scope.with(|| ws_client::drop_client(&url));
 }
 
 #[tokio::test]
 async fn fresh_empty_snapshot_clears_closed_positions() {
-    let (mut ex, url) = fixture("closed", true);
+    let (mut ex, url, scope) = fixture("closed", true);
     check(next(&mut ex).await, 1.);
-    ws_client::drop_client(&url);
-    ws_client::mock_setup(&url);
+    scope.with(|| ws_client::drop_client(&url));
+    scope.with(|| ws_client::mock_setup(&url));
     ex.mock_response_by_url = json!({"positionRisk":[]}).into();
     assert_eq!(next(&mut ex).await.as_array().unwrap().len(), 0);
     assert_eq!(ex.positionsByType["linear"].size(), 0);
     quiet(&mut ex).await;
-    ws_client::drop_client(&url);
+    scope.with(|| ws_client::drop_client(&url));
+}
+
+#[tokio::test]
+async fn same_endpoint_different_accounts() {
+    let (mut a, url, sa) = fixture("shared", true);
+    let (mut b, same_url, sb) = fixture("shared", true);
+    assert_eq!(url, same_url);
+    b.apiKey = Some("second-offline-account".into());
+    b.mock_response_by_url = json!({"leverageBracket": [], "positionRisk":risk("-9")}).into();
+    let (first, second) = tokio::join!(next(&mut a), next(&mut b));
+    check(first, 1.);
+    check(second, 9.);
+    tokio::join!(quiet(&mut a), quiet(&mut b));
+    sa.with(|| ws_client::drop_client(&url));
+    sb.with(|| ws_client::mock_inject(&url, event("-8", 1700000010000)));
+    check(next(&mut b).await, 8.);
+    sa.with(|| ws_client::mock_setup(&url));
+    check(next(&mut a).await, 1.);
+    sb.with(|| ws_client::mock_inject(&url, event("-7", 1700000020000)));
+    check(next(&mut b).await, 7.);
 }
 
 // Run separately so process CPU and peak RSS can be measured without co-runners.
@@ -222,7 +244,7 @@ async fn idle_benchmark() {
     let mode = std::env::var("CCXT_POSITION_MODE").unwrap();
     assert!(matches!(mode.as_str(), "default" | "manual"));
     let automatic = mode == "default";
-    let (mut ex, url) = fixture("idle", automatic);
+    let (mut ex, url, scope) = fixture("idle", automatic);
     let mut returns = 0;
     let mut invalid = 0;
     let start = std::time::Instant::now();
@@ -237,7 +259,7 @@ async fn idle_benchmark() {
             invalid += 1;
         }
     }
-    ws_client::drop_client(&url);
+    scope.with(|| ws_client::drop_client(&url));
     println!(
         "mode={mode} elapsed={:?} returns={returns} invalid={invalid}",
         start.elapsed()
