@@ -22,6 +22,7 @@
 #![allow(non_snake_case)]
 
 pub mod exact;
+pub mod quota;
 
 use indexmap::IndexMap as HashMap;
 use std::sync::Arc;
@@ -134,6 +135,7 @@ impl ThrottleHandle {
     /// Queues one request on the bucket's owner and returns once it has been
     /// served (which is what serializes concurrent callers on one instance).
     pub(crate) async fn wait(&self, refill_rate: f64, capacity: f64, delay_ms: f64, cost: f64) {
+        if quota::prepare(cost).await { return; }
         let (reply, done) = tokio::sync::oneshot::channel::<()>();
         let job = ThrottleJob { refill_rate, capacity, delay_ms, cost, reply };
         if self.sender().send(job).is_err() { return; }
@@ -149,6 +151,7 @@ fn now_ms() -> i64 {
 }
 
 pub struct Internals {
+    pub stream_quota: Option<Arc<dyn quota::Governor>>,
     pub position_sockets: crate::pro::ws_client::PositionSockets,
     pub http_client:    Option<reqwest::Client>,
     // Exact submissions never inherit a caller's retry or redirect policy.
@@ -320,6 +323,7 @@ impl Default for Internals {
     fn default() -> Self {
         Self {
             position_sockets: Default::default(),
+            stream_quota: None,
             http_client:      None,
             exact_http_client: None,
             http_client_validates_ssl: true,
@@ -2047,7 +2051,19 @@ pub trait ExchangeRuntime: crate::exchange_generated::ExchangeBase {
         method:  &str,
         headers: HashMap<String, String>,
         body:    Option<String>,
+    ) -> impl ::std::future::Future<Output = Result<Value>> + Send {
+        self.fetch_admitted(url, method, headers, body, None)
+    }
+
+    fn fetch_admitted(
+        &mut self,
+        url: &str,
+        method: &str,
+        headers: HashMap<String, String>,
+        body: Option<String>,
+        ticket: Option<Box<dyn quota::Permit>>,
     ) -> impl ::std::future::Future<Output = Result<Value>> + Send { async move {
+        let mut ticket = quota::transport(method, ticket).await?;
         // The URL and body are the signer's final strings. Check them before
         // touching the mock, HTTP client, request history or outgoing counters.
         exact::before_transport(method, url, body.as_deref())?;
@@ -2105,8 +2121,11 @@ pub trait ExchangeRuntime: crate::exchange_generated::ExchangeBase {
         }
         if let Some(b) = body                 { req = req.body(b); }
         let __http_t0 = std::time::Instant::now();
-        let resp = req.send().await?;
+        let request = req.build()?;
+        quota::dispatch(&mut ticket, method)?;
+        let resp = client.execute(request).await?;
         let status = resp.status().as_u16();
+        quota::observe(&ticket, status, resp.headers());
         let reason = resp.status().canonical_reason().unwrap_or("");
         // expose the response headers the way the other ports do (last_response_headers and
         // the `headers` argument of handle_errors): venues read them, e.g. grvt takes its
@@ -2180,7 +2199,8 @@ pub trait ExchangeRuntime: crate::exchange_generated::ExchangeBase {
 
     fn request_typed(&mut self, path: &str, scope_segments: &[String], verb: &str, params: Value, cost: Value) -> impl ::std::future::Future<Output = Result<Value>> + Send { async move {
         // Mock transport responses only; preserve the signed request metadata.
-        if matches!(self.mock_response, Value::Null) && matches!(self.mock_response_by_url, Value::Null) {
+        let ticket = quota::before_sign(scope_segments.first().map(String::as_str).unwrap_or(""), verb, cost.as_f64().unwrap_or(1.0)).await?;
+        if ticket.is_none() && matches!(self.mock_response, Value::Null) && matches!(self.mock_response_by_url, Value::Null) {
             self.throttle(&[cost]).await;
         }
         let api_arg = Value::Array(scope_segments.iter().map(|s| Value::Str(s.clone().into())).collect());
@@ -2203,7 +2223,7 @@ pub trait ExchangeRuntime: crate::exchange_generated::ExchangeBase {
                 _ => HashMap::new(),
             };
             if !url.is_empty() {
-                return self.fetch_typed(&url, &method, headers, body).await;
+                return self.fetch_admitted(&url, &method, headers, body, ticket).await;
             }
         }
         if exact::guarded() {
@@ -2245,7 +2265,7 @@ pub trait ExchangeRuntime: crate::exchange_generated::ExchangeBase {
                 headers.insert("X-MBX-APIKEY".to_string(), k.to_string());
             }
         }
-        self.fetch_typed(&url, verb, headers, body).await
+        self.fetch_admitted(&url, verb, headers, body, ticket).await
     } }
 
     /// Route an implicit-API method name to `request_typed`.
@@ -2262,7 +2282,7 @@ pub trait ExchangeRuntime: crate::exchange_generated::ExchangeBase {
             )),
         };
         let api = Value::Array(scope_segments.iter().map(|s| Value::Str(s.clone().into())).collect());
-        let cost = if matches!(self.enableRateLimit, Value::Bool(true)) {
+        let cost = if quota::current().is_some() || matches!(self.enableRateLimit, Value::Bool(true)) {
             self.call_dynamic(
                 "calculate_rate_limiter_cost",
                 &[api, Value::Str(verb.clone().into()), Value::Str(path.clone().into()), params.clone(), config],

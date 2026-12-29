@@ -33,6 +33,7 @@ use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::Value;
+use crate::exchange::quota;
 use crate::value::{Dict, List};
 use crate::pro::cache::OhlcvTick;
 
@@ -1057,6 +1058,8 @@ pub(crate) async fn ensure_client_with_heartbeat(
         }
     }
     let guard = DialGuard(state.clone());
+    let governor = quota::current();
+    let upgrade = quota::socket(governor.as_ref(), quota::Request::Upgrade).await?;
     let dialled = match tls_connector(validate_server_ssl) {
         Ok(connector) => match proxy.as_deref().filter(|p| !p.is_empty()) {
             Some(p) => connect_via_proxy(url, headers, p, connector).await,
@@ -1064,7 +1067,12 @@ pub(crate) async fn ensure_client_with_heartbeat(
                 Ok(req) => tokio_tungstenite::connect_async_tls_with_config(req, None, false, connector)
                     .await
                     .map(|(ws, _resp)| ws)
-                    .map_err(|e| format!("[NetworkError] ws connect {url}: {e}")),
+                    .map_err(|e| {
+                        if let tokio_tungstenite::tungstenite::Error::Http(resp) = &e {
+                            quota::observe(&upgrade, resp.status().as_u16(), resp.headers());
+                        }
+                        format!("[NetworkError] ws connect {url}: {e}")
+                    }),
                 Err(e) => Err(e),
             },
         },
@@ -1091,6 +1099,10 @@ pub(crate) async fn ensure_client_with_heartbeat(
     tokio::spawn(async move {
         let writer = async {
             while let Some(msg) = rx.recv().await {
+                // Text/binary login, subscribe and re-auth frames all cross this writer.
+                // Keep payloads inside the socket; limit only outbound application frames.
+                if matches!(msg, Message::Text(_) | Message::Binary(_))
+                    && quota::socket(governor.as_ref(), quota::Request::Frame).await.is_err() { break; }
                 if write.send(msg).await.is_err() { break; }
             }
         };
