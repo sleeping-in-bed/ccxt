@@ -103,6 +103,132 @@
                         "timestamp": 1780000000103
                     }
                 ]
+            },
+            {
+                "description": "perpetual limit applies to both sides after replaying the full snapshot",
+                "input": [
+                    "BTC/USDT:USDT",
+                    2
+                ],
+                "url": "wss://contract.mexc.com/edge",
+                "messages": [
+                    {
+                        "channel": "rs.sub.depth",
+                        "data": "success",
+                        "ts": 1780000000000
+                    },
+                    {
+                        "channel": "push.depth",
+                        "symbol": "BTC_USDT",
+                        "ts": 1780000000103,
+                        "data": {
+                            "begin": 101,
+                            "end": 103,
+                            "version": 103,
+                            "bids": [
+                                [
+                                    101,
+                                    7,
+                                    1
+                                ]
+                            ],
+                            "asks": [
+                                [
+                                    104,
+                                    0,
+                                    0
+                                ]
+                            ]
+                        }
+                    }
+                ],
+                "httpResponse": {
+                    "success": true,
+                    "code": 0,
+                    "data": {
+                        "timestamp": 1780000000000,
+                        "version": 100,
+                        "bids": [
+                            [
+                                100,
+                                2,
+                                1
+                            ],
+                            [
+                                99,
+                                3,
+                                1
+                            ],
+                            [
+                                98,
+                                2,
+                                1
+                            ]
+                        ],
+                        "asks": [
+                            [
+                                104,
+                                3,
+                                1
+                            ],
+                            [
+                                105,
+                                4,
+                                1
+                            ],
+                            [
+                                106,
+                                5,
+                                1
+                            ],
+                            [
+                                107,
+                                6,
+                                1
+                            ]
+                        ]
+                    }
+                },
+                "sentMessages": [
+                    {
+                        "method": "sub.depth",
+                        "param": {
+                            "symbol": "BTC_USDT"
+                        }
+                    }
+                ],
+                "parsedResponses": [
+                    {
+                        "bids": [
+                            [
+                                101,
+                                7,
+                                1
+                            ],
+                            [
+                                100,
+                                2,
+                                1
+                            ]
+                        ],
+                        "asks": [
+                            [
+                                105,
+                                4,
+                                1
+                            ],
+                            [
+                                106,
+                                5,
+                                1
+                            ]
+                        ],
+                        "nonce": 103,
+                        "symbol": "BTC/USDT:USDT",
+                        "datetime": "2026-05-28T20:26:40.103Z",
+                        "timestamp": 1780000000103
+                    }
+                ]
             }
         ],
         "watchBidsAsks": [

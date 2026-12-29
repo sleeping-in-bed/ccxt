@@ -829,8 +829,36 @@ export default class mexc extends mexcRest {
                 'symbol': market['id'],
             };
             const orderbook = await this.watchSwapPublic (channel, messageHash, requestParams, params) as WsOrderBook;
-            return orderbook.limit ();
+            if (limit === undefined) {
+                return orderbook.limit ();
+            }
+            // Keep the full book for deltas. A level outside the requested view
+            // can become the best price without ever receiving another update.
+            return this.orderBook ({
+                'symbol': orderbook['symbol'],
+                'timestamp': orderbook['timestamp'],
+                'datetime': orderbook['datetime'],
+                'nonce': orderbook['nonce'],
+                'bids': this.orderBookLevels (orderbook['bids'], limit),
+                'asks': this.orderBookLevels (orderbook['asks'], limit),
+            });
         }
+    }
+
+    /**
+     * @ignore
+     * @description read at most limit levels without trimming the shared book
+     */
+    orderBookLevels (side: OrderBookSide, limit: number): List {
+        const levels = [];
+        for (let i = 0; i < limit; i++) {
+            const level = this.safeList (side, i);
+            if (level === undefined) {
+                break;
+            }
+            levels.push (level);
+        }
+        return levels;
     }
 
     handleOrderBookSubscription (client: Client, message: Dict): void {

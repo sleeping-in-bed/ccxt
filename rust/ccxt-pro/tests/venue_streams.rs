@@ -767,15 +767,19 @@ mod depth {
             self.respond(self.request().await, nonce).await;
         }
 
-        async fn respond(&self, mut http: TcpStream, nonce: i64) {
+        async fn respond(&self, http: TcpStream, nonce: i64) {
             let body = if self.gate {
                 json!({"current":TS/1000,"id":nonce,"bids":[{"p":"100","s":2}],
                     "asks":[{"p":"104","s":3},{"p":"105","s":4}]})
             } else {
                 json!({"success":true,"code":0,"data":{"timestamp":TS,"version":nonce,
                     "bids":[[100,2,1]],"asks":[[104,3,1],[105,4,1]]}})
-            }
-            .to_string();
+            };
+            self.respond_json(http, body).await;
+        }
+
+        async fn respond_json(&self, mut http: TcpStream, sample: Json) {
+            let body = sample.to_string();
             let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len());
             http.write_all(response.as_bytes()).await.unwrap();
         }
@@ -839,6 +843,98 @@ mod depth {
             peer
         });
         check(ob.unwrap(), 114, 11);
+        drop_client(&fx.url);
+    }
+
+    #[tokio::test]
+    async fn gate_snapshot_keeps_milliseconds_through_reconnect() {
+        let (fx, mut market) = Fixture::new(true).await;
+        // Rounded seconds can disagree with the more precise microsecond clock.
+        for (i, (current, micros, offset)) in [
+            (json!(1780000000.766), json!(1780000000765649_i64), 765),
+            (json!(1780000000.765), Json::Null, 765),
+            (Json::Null, json!("1780000000001999"), 1),
+            (json!(1780000000), Json::Null, 0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let seq = 1000 + i as i64 * 2;
+            let (book, mut peer) = tokio::join!(market.watch(), async {
+                let mut peer = fx.subscribe().await;
+                // The entire buffered update is covered. Publish the REST timestamp.
+                fx.delta(&mut peer, seq - 2, seq - 1, 9).await;
+                let mut body =
+                    json!({"id":seq,"bids":[{"p":"100","s":2}],"asks":[{"p":"105","s":4}]});
+                if !current.is_null() {
+                    body["current"] = current;
+                }
+                if !micros.is_null() {
+                    body["current_us"] = micros;
+                }
+                fx.respond_json(fx.request().await, body).await;
+                peer
+            });
+            let book = book.unwrap();
+            assert_eq!(book.nonce, Some(seq));
+            assert_eq!(book.timestamp, Some(TS + offset));
+            assert_eq!(
+                book.datetime.as_deref(),
+                Some(format!("2026-05-28T20:26:40.{offset:03}Z").as_str())
+            );
+            fx.delta(&mut peer, seq + 1, seq + 1, 7).await;
+            check(market.watch().await.unwrap(), seq + 1, 7);
+            peer.close(None).await.unwrap();
+            assert!(market.watch().await.unwrap_err().is("NetworkError"));
+        }
+        drop_client(&fx.url);
+    }
+
+    #[tokio::test]
+    async fn mexc_limit_preserves_deep_levels_and_resets_on_reconnect() {
+        let (fx, market) = Fixture::new(false).await;
+        let Market::Mexc(mut ex) = market else {
+            unreachable!()
+        };
+        for seq in [100, 104] {
+            let (book, mut peer) = tokio::join!(
+                io(ex.watch_order_book(SYMBOL, Some(2), ())),
+                async {
+                    let mut peer = fx.subscribe().await;
+                    fx.delta(&mut peer, seq, seq + 1, 7).await;
+                    let snapshot = json!({"success":true,"code":0,"data":{"timestamp":TS,"version":seq,
+                    "bids":[[100,2,1],[99,3,1],[98,seq,1]],"asks":[[105,4,1],[106,5,1],[107,6,1],[108,seq,1]]}});
+                    fx.respond_json(fx.request().await, snapshot).await;
+                    peer
+                }
+            );
+            let book = book.unwrap();
+            assert_eq!(book.nonce, Some(seq + 1));
+            assert_eq!(book.bids, [[101., 7.], [100., 2.]]);
+            assert_eq!(book.asks, [[105., 4.], [106., 5.]]);
+            // Change an unseen price level. The next call asks for a different view.
+            let hidden = json!({"channel":"push.depth","symbol":"BTC_USDT","ts":TS+seq+2,
+                "data":{"begin":seq+2,"end":seq+2,"version":seq+2,
+                    "bids":[[99,8,1]],"asks":[[107,9,1]]}});
+            peer.send(Message::Text(hidden.to_string())).await.unwrap();
+            let small = io(ex.watch_order_book(SYMBOL, Some(1), ())).await.unwrap();
+            assert_eq!(small.bids, [[101., 7.]]);
+            assert_eq!(small.asks, [[105., 4.]]);
+            assert_eq!(small.timestamp, Some(TS + seq + 2));
+            let promote = json!({"channel":"push.depth","symbol":"BTC_USDT","ts":TS+seq+3,
+                "data":{"begin":seq+3,"end":seq+3,"version":seq+3,
+                    "bids":[[101,0,0],[100,0,0]],"asks":[[105,0,0],[106,0,0]]}});
+            peer.send(Message::Text(promote.to_string())).await.unwrap();
+            let full = io(ex.watch_order_book(SYMBOL, None, ())).await.unwrap();
+            assert_eq!(full.nonce, Some(seq + 3));
+            assert_eq!(full.bids, [[99., 8.], [98., seq as f64]]);
+            assert_eq!(full.asks, [[107., 9.], [108., seq as f64]]);
+            peer.close(None).await.unwrap();
+            assert!(io(ex.watch_order_book(SYMBOL, Some(2), ()))
+                .await
+                .unwrap_err()
+                .is("NetworkError"));
+        }
         drop_client(&fx.url);
     }
 
@@ -966,7 +1062,13 @@ mod depth {
                     peer
                 }
             );
-            let data = Json::from(raw.unwrap());
+            let snapshot = raw.unwrap();
+            if !gate {
+                // A bounded view should not allocate another persistent book per frame.
+                assert!(matches!(snapshot.at("bids"), Value::Arr(_)));
+                assert!(matches!(snapshot.at("asks"), Value::Arr(_)));
+            }
+            let data = Json::from(snapshot);
             assert_eq!(data["timestamp"].as_u64(), Some((TS + 103) as u64));
             assert_eq!(data["nonce"].as_u64(), Some(103));
             assert_eq!(data["bids"][0][0].as_f64(), Some(101.0));

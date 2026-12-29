@@ -504,6 +504,19 @@ export function printStmt(ctx: RustMethodContext, lines: string[], stmt: IRStmt,
     case 'returnStmt': {
         // Evaluate normalized fields before moving the original map into the result.
         const call = stmt.value;
+        // A bounded projection of already sorted sides is a terminal snapshot.
+        // Do not allocate persistent book and side handles on every publication.
+        if (ctx.isWs && ctx.method.name === 'watchOrderBook' && !ctx.inTrySync && !ctx.inTryAsync
+            && call?.kind === 'methodCall' && call.receiver.kind === 'thisRef' && call.method === 'orderBook'
+            && call.args.length === 1 && call.args[0].kind === 'dictLit') {
+            const snapshot = call.args[0];
+            if (['bids', 'asks'].every(side => snapshot.entries.some(e =>
+                !e.spread && e.key.kind === 'strLit' && e.key.value === side
+                && e.value.kind === 'methodCall' && e.value.receiver.kind === 'thisRef' && e.value.method === 'orderBookLevels'))) {
+                lines.push(`${pad}return ${coerce(printExpr(ctx, snapshot), ctx.retTy)};`);
+                return;
+            }
+        }
         if (ctx.base && (ctx.method.name === 'safeOrder' || ctx.method.name === 'safeTicker')
             && call?.kind === 'methodCall' && call.receiver.kind === 'thisRef' && call.method === 'extend' && call.args.length === 2) {
             const [head, fields] = call.args;
