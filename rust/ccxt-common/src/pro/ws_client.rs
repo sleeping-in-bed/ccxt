@@ -20,6 +20,8 @@
 
 #![allow(dead_code)]
 
+pub mod observer;
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
@@ -1072,6 +1074,7 @@ pub(crate) async fn ensure_client_with_heartbeat(
     drop(guard);
     let (outgoing, mut rx) = channels.flatten().ok_or("[NetworkError] websocket dial superseded")?;
 
+    let evidence = observer::Connection::begin(&state);
     let st = state.clone();
     tokio::spawn(async move {
         let writer = async {
@@ -1108,7 +1111,12 @@ pub(crate) async fn ensure_client_with_heartbeat(
                     Some(Ok(Message::Binary(b))) if decompress_binary => parse_binary(&b),
                     Some(Ok(Message::Binary(b))) => parse_raw_binary(&b),
                     Some(Ok(Message::Pong(_))) if heartbeat.is_none() => {
+                        if let Some(c) = &evidence { c.heartbeat(); }
                         st.socket_update(|c| c.last_pong_ms = now_ms());
+                        continue;
+                    }
+                    Some(Ok(Message::Ping(_))) => {
+                        if let Some(c) = &evidence { c.heartbeat(); }
                         continue;
                     }
                     None | Some(Ok(Message::Close(_)) | Err(_)) => break,
@@ -1116,8 +1124,10 @@ pub(crate) async fn ensure_client_with_heartbeat(
                 };
                 if heartbeat.as_ref().is_some_and(|h| h.is_pong(&msg)) {
                     last_pong = Some(Instant::now());
+                    if let Some(c) = &evidence { c.heartbeat(); }
                     st.socket_update(|c| c.last_pong_ms = now_ms());
                 } else {
+                    if let Some(c) = &evidence { c.receive(&msg); }
                     st.socket_update(move |c| c.incoming.push_back(msg));
                 }
             }
@@ -1141,6 +1151,7 @@ pub(crate) async fn ensure_client_with_heartbeat(
             c.connected = false;
             c.closed = true;
         });
+        drop(evidence);
         let _ = tokio::time::timeout(Duration::from_secs(1), write.close()).await;
     });
     Ok(state)
