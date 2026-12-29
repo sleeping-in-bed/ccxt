@@ -78,6 +78,8 @@ export default class mexc extends mexcRest {
             'streaming': {
                 'ping': this.ping,
                 'keepAlive': 8000,
+                // Match swap and spot replies in the socket reader between watch calls.
+                'staticPongPatterns': [ { 'channel': 'pong' }, { 'msg': 'PONG' } ],
             },
             'exceptions': {
             },

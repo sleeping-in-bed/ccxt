@@ -116,4 +116,5 @@ futures = "0.3"
 indexmap = { version = "2", features = ["serde"] }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["macros", "rt", "time"] }
+tokio = { version = "1", features = ["macros", "rt", "time", "net", "test-util"] }
+tokio-tungstenite = { version = "0.24", default-features = false, features = ["handshake"] }

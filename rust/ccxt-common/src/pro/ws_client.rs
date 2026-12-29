@@ -22,6 +22,8 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::time::Instant;
 
 use futures::{SinkExt, StreamExt};
 use std::sync::LazyLock;
@@ -42,6 +44,7 @@ pub struct ClientState {
     generation: i64,
     /// Bumped by the owner on every observable state change.
     gen_rx: watch::Receiver<u64>,
+    heartbeat_timeout: std::sync::OnceLock<()>,
 }
 
 /// Per-connection state. Created, mutated and dropped only on the client
@@ -57,6 +60,8 @@ struct ClientCore {
     /// Set while one caller is inside `ensure_client`'s dial for this url; the
     /// store decides the winner, so concurrent callers never open two sockets.
     connecting: bool,
+    // Dropping this sender cancels the reader, writer and timer together.
+    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     /// Parsed inbound messages awaiting dispatch to `handle_message`.
     incoming: VecDeque<Value>,
     /// messageHash → resolved value (set by `handle_message` via `resolve`).
@@ -373,23 +378,30 @@ impl ClientState {
         rx
     }
 
-    fn push_incoming(&self, v: Value) {
-        self.current(move |c| { c.incoming.push_back(v); bump(c); });
+    pub(crate) fn heartbeat_timed_out(&self) -> bool {
+        self.heartbeat_timeout.get().is_some()
+    }
+
+    // A URL can already refer to a replacement while the old socket is
+    // shutting down. Only the handle elected for this dial can publish or close.
+    fn socket_update(&self, f: impl FnOnce(&mut ClientCore) + Send + 'static) {
+        self.current(move |c| {
+            if !c.closed {
+                f(c);
+                bump(c);
+            }
+        });
     }
 
     /// Await the next inbound message. `None` once the socket is closed and
     /// the backlog is drained. The waiter is armed before the queue is read, so
     /// a resolve/push racing the await is never lost.
     pub async fn next_message(&self) -> Option<Value> {
-        let mock = self.with(|c| c.mock);
         let mut rx = self.waiter();
         loop {
-            let next = self.with(|c| c.incoming.pop_front());
-            if next.is_some() {
+            let (next, closed, mock) = self.current(|c| (c.incoming.pop_front(), c.closed, c.mock))?;
+            if next.is_some() || closed {
                 return next;
-            }
-            if self.with(|c| c.closed) {
-                return None;
             }
             if mock {
                 // Static WS test: the mock queue is fed by the frame injector.
@@ -600,11 +612,6 @@ impl ClientState {
         })
     }
 
-    /// Keep-alive frame straight onto the writer queue (false once it is gone).
-    fn send_ping(&self) -> bool {
-        self.current(|c| c.outgoing.send(Message::Ping(Vec::new())).is_ok()).unwrap_or(false)
-    }
-
     /// Injected inbound frame → the same queue the socket reader feeds.
     pub fn mock_inject(&self, msg: Value) {
         self.with_mut(move |c| c.incoming.push_back(msg));
@@ -638,10 +645,6 @@ impl ClientState {
                 c.rejections.insert(h, err.clone());
             }
         });
-    }
-
-    fn is_closed(&self) -> bool {
-        self.current(|c| c.closed).unwrap_or(true)
     }
 
     pub fn on_pong(&self) {
@@ -928,6 +931,44 @@ async fn connect_via_proxy(
     Ok(ws)
 }
 
+/// Static application heartbeats are opt-in. Replies are matched on the
+/// transport so a paused watch consumer cannot delay pong accounting.
+pub(crate) struct Heartbeat {
+    ping: Message,
+    period: Duration,
+    misses: f64,
+    replies: List,
+}
+
+impl Heartbeat {
+    pub(crate) fn new(streaming: &Value, options: &Value, ping: Value) -> Self {
+        let period = options.at("keepAlive").as_i64()
+            .or_else(|| streaming.at("keepAlive").as_i64()).unwrap_or(30_000);
+        let misses = options.at("maxPingPongMisses").as_f64()
+            .or_else(|| streaming.at("maxPingPongMisses").as_f64()).unwrap_or(2.0);
+        let text = match ping {
+            Value::Str(s) => s.into_owned(),
+            Value::Dict(_) => serde_json::Value::from(&ping).to_string(),
+            _ => panic!("[ExchangeError] invalid static websocket ping"),
+        };
+        let Value::Arr(replies) = streaming.at("staticPongPatterns") else { unreachable!() };
+        Self {
+            ping: Message::Text(text),
+            period: Duration::from_millis(period.max(0) as u64),
+            misses,
+            replies: replies.clone(),
+        }
+    }
+
+    fn is_pong(&self, msg: &Value) -> bool {
+        self.replies.iter().any(|pattern| match pattern {
+            Value::Str(_) => msg == pattern,
+            Value::Dict(fields) => !fields.is_empty() && fields.iter().all(|(k, v)| msg.at(k) == v),
+            _ => false,
+        })
+    }
+}
+
 pub async fn ensure_client(url: &str, proxy: Option<String>, decompress_binary: bool) -> Result<Arc<ClientState>, String> {
     ensure_client_with_headers(url, &[], proxy, decompress_binary).await
 }
@@ -951,22 +992,35 @@ pub async fn ensure_client_with_options(
     decompress_binary: bool,
     validate_server_ssl: bool,
 ) -> Result<Arc<ClientState>, String> {
+    ensure_client_with_heartbeat(url, headers, proxy, decompress_binary, validate_server_ssl, None).await
+}
+
+pub(crate) async fn ensure_client_with_heartbeat(
+    url: &str,
+    headers: &[(String, String)],
+    proxy: Option<String>,
+    decompress_binary: bool,
+    validate_server_ssl: bool,
+    heartbeat: Option<Arc<Heartbeat>>,
+) -> Result<Arc<ClientState>, String> {
     let state = ensure_slot(url);
     // The store elects exactly one dialer per slot; a caller that loses the
     // election waits for that dial and then takes the claim itself, so two
     // callers never open two sockets.
     loop {
         let mut rx = state.waiter();
-        match state.with(|c| {
-            if c.connected {
-                ConnectClaim::Connected
+        match state.current(|c| {
+            if c.closed {
+                None
+            } else if c.connected {
+                Some(ConnectClaim::Connected)
             } else if c.connecting {
-                ConnectClaim::Wait
+                Some(ConnectClaim::Wait)
             } else {
                 c.connecting = true;
-                ConnectClaim::Claimed
+                Some(ConnectClaim::Claimed)
             }
-        }) {
+        }).flatten().ok_or("[NetworkError] websocket dial superseded")? {
             ConnectClaim::Connected => return Ok(state),
             ConnectClaim::Claimed => break,
             ConnectClaim::Wait => {
@@ -976,6 +1030,19 @@ pub async fn ensure_client_with_options(
             }
         }
     }
+    // A cancelled upgrade must release the claim for the next subscriber.
+    struct DialGuard(Arc<ClientState>);
+    impl Drop for DialGuard {
+        fn drop(&mut self) {
+            self.0.current(|c| {
+                if c.connecting {
+                    c.connecting = false;
+                    bump(c);
+                }
+            });
+        }
+    }
+    let guard = DialGuard(state.clone());
     let dialled = match tls_connector(validate_server_ssl) {
         Ok(connector) => match proxy.as_deref().filter(|p| !p.is_empty()) {
             Some(p) => connect_via_proxy(url, headers, p, connector).await,
@@ -989,76 +1056,92 @@ pub async fn ensure_client_with_options(
         },
         Err(e) => Err(e),
     };
-    let ws = match dialled {
-        Ok(ws) => ws,
-        Err(e) => {
-            state.with_mut(|c| c.connecting = false);
-            return Err(e);
-        }
-    };
+    let ws = dialled?;
     let (mut write, mut read) = ws.split();
-    let maybe_rx = state.with(|c| c.pending_rx.take());
-    let mut rx = match maybe_rx {
-        Some(rx) => rx,
-        None => {
-            let e = format!("[NetworkError] ws {url} slot has no writer channel");
-            state.with_mut(|c| c.connecting = false);
-            return Err(e);
-        }
-    };
-    state.with_mut(|c| c.last_pong_ms = now_ms());
-
-    // Writer task: drain the outgoing queue to the socket.
-    tokio::spawn(async move {
-        while let Some(msg) = rx.recv().await {
-            if write.send(msg).await.is_err() {
-                break;
-            }
-        }
-        let _ = write.close().await;
-    });
-
-    // Reader task: decode frames → incoming queue.
-    let st = state.clone();
-    tokio::spawn(async move {
-        while let Some(frame) = read.next().await {
-            match frame {
-                Ok(Message::Text(t)) => st.push_incoming(parse_text(&t)),
-                Ok(Message::Binary(b)) => st.push_incoming(if decompress_binary { parse_binary(&b) } else { parse_raw_binary(&b) }),
-                Ok(Message::Pong(_)) => st.on_pong(),
-                // tungstenite answers Ping frames with Pong automatically.
-                Ok(Message::Ping(_)) => {}
-                Ok(Message::Close(_)) | Err(_) => break,
-                _ => {}
-            }
-        }
-        st.current(|c| {
-            c.connected = false;
-            c.closed = true;
-            bump(c);
-        });
-    });
-
-    // Keep-alive: an unsolicited Ping every 30s; the peer's Pong updates
-    // last_pong. (Full miss-count RequestTimeout handling is a later refinement.)
-    let st2 = state.clone();
-    tokio::spawn(async move {
-        let mut iv = tokio::time::interval(std::time::Duration::from_secs(30));
-        iv.tick().await; // first tick fires immediately; skip it
-        loop {
-            iv.tick().await;
-            if st2.is_closed() {
-                break;
-            }
-            if !st2.send_ping() {
-                break;
-            }
-        }
-    });
-
-    state.with_mut(|c| {
+    let (shutdown, cancelled) = tokio::sync::oneshot::channel();
+    let channels = state.current(move |c| {
+        if c.closed { return None; }
+        let rx = c.pending_rx.take()?;
+        c.shutdown = Some(shutdown);
+        c.last_pong_ms = now_ms();
         c.connected = true;
         c.connecting = false;
+        bump(c);
+        Some((c.outgoing.clone(), rx))
+    });
+    drop(guard);
+    let (outgoing, mut rx) = channels.flatten().ok_or("[NetworkError] websocket dial superseded")?;
+
+    let st = state.clone();
+    tokio::spawn(async move {
+        let writer = async {
+            while let Some(msg) = rx.recv().await {
+                if write.send(msg).await.is_err() { break; }
+            }
+        };
+        let reader = async {
+            let period = heartbeat.as_ref().map_or(Duration::from_secs(30), |h| h.period);
+            let mut timer = tokio::time::interval(period.max(Duration::from_millis(1)));
+            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            timer.tick().await;
+            let mut last_pong = None;
+            loop {
+                let frame = tokio::select! {
+                    frame = read.next() => frame,
+                    _ = timer.tick(), if !period.is_zero() => {
+                        let ping = if let Some(h) = &heartbeat {
+                            let now = Instant::now();
+                            let last = *last_pong.get_or_insert(now);
+                            if now.duration_since(last).as_secs_f64() > period.as_secs_f64() * h.misses {
+                                return true;
+                            }
+                            h.ping.clone()
+                        } else {
+                            Message::Ping(Vec::new())
+                        };
+                        if outgoing.send(ping).is_err() { break; }
+                        continue;
+                    }
+                };
+                let msg = match frame {
+                    Some(Ok(Message::Text(t))) => parse_text(&t),
+                    Some(Ok(Message::Binary(b))) if decompress_binary => parse_binary(&b),
+                    Some(Ok(Message::Binary(b))) => parse_raw_binary(&b),
+                    Some(Ok(Message::Pong(_))) if heartbeat.is_none() => {
+                        st.socket_update(|c| c.last_pong_ms = now_ms());
+                        continue;
+                    }
+                    None | Some(Ok(Message::Close(_)) | Err(_)) => break,
+                    _ => continue, // tungstenite automatically answers control pings
+                };
+                if heartbeat.as_ref().is_some_and(|h| h.is_pong(&msg)) {
+                    last_pong = Some(Instant::now());
+                    st.socket_update(|c| c.last_pong_ms = now_ms());
+                } else {
+                    st.socket_update(move |c| c.incoming.push_back(msg));
+                }
+            }
+            false
+        };
+        let timed_out = tokio::select! {
+            timeout = reader => timeout,
+            _ = writer => false,
+            _ = cancelled => false,
+        };
+        st.socket_update(move |c| {
+            if timed_out {
+                let _ = c.handle.heartbeat_timeout.set(());
+                c.incoming.clear();
+                let error = Value::from("[RequestTimeout] websocket ping-pong timed out");
+                for hash in c.futures.clone() {
+                    core_flight_settle(c, &hash, Err(error.clone()));
+                    c.rejections.insert(hash, error.clone());
+                }
+            }
+            c.connected = false;
+            c.closed = true;
+        });
+        let _ = tokio::time::timeout(Duration::from_secs(1), write.close()).await;
     });
     Ok(state)
 }
@@ -1088,12 +1171,16 @@ fn ensure_slot(url: &str) -> Arc<ClientState> {
         let (out_tx, out_rx) = mpsc::unbounded_channel::<Message>();
         let (gen_tx, gen_rx) = watch::channel(0u64);
         s.generation += 1;
-        let handle = Arc::new(ClientState { url: u.1.clone(), scope: u.0, generation: s.generation, gen_rx });
+        let handle = Arc::new(ClientState {
+            url: u.1.clone(), scope: u.0, generation: s.generation, gen_rx,
+            heartbeat_timeout: Default::default(),
+        });
         s.clients.insert(u.clone(), ClientCore {
             handle: handle.clone(),
             outgoing: out_tx,
             pending_rx: Some(out_rx),
             connecting: false,
+            shutdown: None,
             incoming: VecDeque::new(),
             resolved: HashMap::new(),
             resolved_ohlcv: HashMap::new(),
@@ -1126,6 +1213,7 @@ pub fn drop_client(url: &str) {
         if let Some(c) = s.clients.get_mut(&u) {
             c.closed = true;
             c.connected = false;
+            c.shutdown.take();
             bump(c);
         }
     });
@@ -1953,6 +2041,28 @@ mod tests {
         let headers = vec![("X-Gate-Size-Decimal".to_string(), "1".to_string())];
         ensure_client_with_headers(&url, &headers, None, true).await.expect("connect");
         assert_eq!(rx.await.unwrap().as_deref(), Some("1"));
+        drop_client(&url);
+    }
+
+    #[tokio::test]
+    async fn cancelled_upgrade_releases_dial_for_the_next_subscriber() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let first = url.clone();
+        let dial = tokio::spawn(async move { ensure_client(&first, None, true).await });
+        let (pending, _) = listener.accept().await.unwrap();
+        dial.abort();
+        assert!(dial.await.is_err());
+        drop(pending);
+        let retry = async {
+            let (connected, socket) = tokio::join!(
+                ensure_client(&url, None, true),
+                async { tokio_tungstenite::accept_async(listener.accept().await.unwrap().0).await }
+            );
+            connected.unwrap();
+            socket.unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(5), retry).await.unwrap();
         drop_client(&url);
     }
 

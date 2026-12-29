@@ -85,6 +85,8 @@ export default class bitget extends bitgetRest {
             },
             'streaming': {
                 'ping': this.ping,
+                // Both bare and wrapped replies acknowledge the same fixed text ping.
+                'staticPongPatterns': [ 'pong', { 'message': 'pong' } ],
             },
             'exceptions': {
                 'ws': {

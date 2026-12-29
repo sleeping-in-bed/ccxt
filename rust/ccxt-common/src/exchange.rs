@@ -448,6 +448,8 @@ pub struct Exchange {
     pub bidsasks:          Value,
     pub ohlcvs:            crate::pro::cache::CacheShelf,
     pub clients:           Value,
+    streaming:             Value,
+    heartbeat:             Option<Arc<crate::pro::ws_client::Heartbeat>>,
     /// Plain dict, never tagged: reads and writes are the stdlib map ops.
     pub balance:           crate::value::Dict,
     pub liquidations:      Option<crate::pro::cache::Cache>,
@@ -803,6 +805,8 @@ impl Exchange {
             bidsasks:      Value::Map(HashMap::new()),
             ohlcvs:        crate::pro::cache::CacheShelf::new(),
             clients:       Value::Map(HashMap::new()),
+            streaming:     Value::Null,
+            heartbeat:     None,
             balance:       crate::value::Dict::default(),
             liquidations:  None,
             myLiquidations: None,
@@ -907,6 +911,8 @@ impl Exchange {
             }
         };
         assign(&mut self.api, get("api"));
+        self.streaming = get("streaming");
+        self.heartbeat = None;
         if let Value::Dict(m) = get("urls") { self.urls = m; }
         if let Value::Dict(m) = get("has") { self.has = m; }
         assign(&mut self.hostname, get("hostname"));
@@ -1682,7 +1688,17 @@ pub trait ExchangeRuntime: crate::exchange_generated::ExchangeBase {
             }).collect(),
             _ => Vec::new(),
         };
-        let client = match crate::pro::ws_client::ensure_client_with_options(&url, &__ws_headers, __ws_proxy, __decompress_binary, self.validates_server_ssl()).await {
+        // Only venues declaring fixed replies have a reusable ping. Generate
+        // it once through the venue's own override, never on the per-tick path.
+        if self.heartbeat.is_none() && self.streaming.at("staticPongPatterns").as_array().is_some() {
+            let ping = self.dispatch_to_derived("ping", &[Value::Null]).await.unwrap_or_default();
+            let options = self.options.get("ws").unwrap_or(&Value::Null);
+            let heartbeat = crate::pro::ws_client::Heartbeat::new(&self.streaming, options, ping);
+            self.heartbeat = Some(Arc::new(heartbeat));
+        }
+        let client = match crate::pro::ws_client::ensure_client_with_heartbeat(
+            &url, &__ws_headers, __ws_proxy, __decompress_binary, self.validates_server_ssl(), self.heartbeat.clone(),
+        ).await {
             Ok(c) => c,
             Err(e) => panic!("{}", e),
         };
@@ -1820,6 +1836,7 @@ pub trait ExchangeRuntime: crate::exchange_generated::ExchangeBase {
             };
             let msg = match received {
                 Some(m) => m,
+                None if client.heartbeat_timed_out() => panic!("[RequestTimeout] websocket ping-pong timed out"),
                 None => panic!("[NetworkError] {} websocket connection closed", url),
             };
             if std::env::var("CCXT_WS_DEBUG").is_ok() {
