@@ -642,3 +642,378 @@ mod mexc_contract {
         drop_client(&url);
     }
 }
+
+#[cfg(feature = "gate")]
+mod depth {
+    use super::*;
+    use ccxt_pro::{types::OrderBook, Gate};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    const TS: i64 = 1_780_000_000_000;
+
+    enum Market {
+        Gate(Box<Gate>),
+        Mexc(Box<Mexc>),
+    }
+
+    struct Fixture {
+        ws: TcpListener,
+        rest: TcpListener,
+        url: String,
+        gate: bool,
+    }
+
+    impl Fixture {
+        async fn new(gate: bool) -> (Self, Market) {
+            let ws = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let rest = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}", ws.local_addr().unwrap());
+            let http = format!("http://{}", rest.local_addr().unwrap());
+            let config = Value::from(json!({
+                "enableRateLimit":false,
+                "urls":{"api":{"swap":{"usdt":url},"public":{"futures":http},
+                    "ws":{"swap":url},"contract":{"public":http}}},
+                "markets":[{"symbol":SYMBOL,"id":"BTC_USDT","type":"swap","spot":false,
+                    "swap":true,"contract":true,"linear":true,"contractSize":0.001,
+                    "settle":"USDT","settleId":"USDT","base":"BTC","quote":"USDT"}]
+            }));
+            let market = if gate {
+                Market::Gate(Box::new(Gate::new(config)))
+            } else {
+                Market::Mexc(Box::new(Mexc::new(config)))
+            };
+            let (ex, socket_key, rest_key): (&ccxt_pro::Exchange, _, _) = match &market {
+                Market::Gate(ex) => (ex, ("swap", "usdt"), ("public", "futures")),
+                Market::Mexc(ex) => (ex, ("ws", "swap"), ("contract", "public")),
+            };
+            assert!(ex.markets.as_ref().unwrap().contains_key(SYMBOL));
+            let api = &ex.urls["api"];
+            assert_eq!(
+                api.at(socket_key.0).at(socket_key.1).as_str(),
+                Some(url.as_str())
+            );
+            assert_eq!(
+                api.at(rest_key.0).at(rest_key.1).as_str(),
+                Some(http.as_str())
+            );
+            (
+                Self {
+                    ws,
+                    rest,
+                    url,
+                    gate,
+                },
+                market,
+            )
+        }
+
+        async fn subscribe(&self) -> Peer {
+            let (stream, _) = io(self.ws.accept()).await.unwrap();
+            stream.set_nodelay(true).unwrap();
+            let mut peer = io(accept_async(stream)).await.unwrap();
+            self.ack(&mut peer).await;
+            peer
+        }
+
+        async fn ack(&self, peer: &mut Peer) {
+            let sub: Json =
+                ccxt_pro::serde_json::from_str(frame(peer).await.to_text().unwrap()).unwrap();
+            eprintln!("subscribe {sub}");
+            let ack = if self.gate {
+                assert_eq!(sub["event"], "subscribe");
+                assert_eq!(sub["channel"], "futures.order_book_update");
+                assert_eq!(sub["payload"][0], "BTC_USDT");
+                json!({"id":sub["id"],"event":"subscribe","channel":sub["channel"],"result":{"status":"success"}})
+            } else {
+                assert_eq!(sub["method"], "sub.depth");
+                assert_eq!(sub["param"]["symbol"], "BTC_USDT");
+                json!({"channel":"rs.sub.depth","data":"success","ts":TS})
+            };
+            peer.send(Message::Text(ack.to_string())).await.unwrap();
+        }
+
+        async fn delta(&self, peer: &mut Peer, first: i64, last: i64, size: i64) {
+            let message = if self.gate {
+                json!({"channel":"futures.order_book_update","event":"update",
+                    "result":{"s":"BTC_USDT","U":first,"u":last,"t":TS+last,
+                        "b":[{"p":"101","s":size}],"a":[{"p":"104","s":0}]}})
+            } else {
+                json!({"channel":"push.depth","symbol":"BTC_USDT","ts":TS+last,
+                    "data":{"begin":first,"end":last,"version":last,
+                        "bids":[[101,size,1]],"asks":[[104,0,0]]}})
+            };
+            peer.send(Message::Text(message.to_string())).await.unwrap();
+        }
+
+        async fn request(&self) -> TcpStream {
+            let (stream, _) = io(self.rest.accept()).await.unwrap();
+            let mut http = BufReader::new(stream);
+            let mut request = String::new();
+            while !request.ends_with("\r\n\r\n") {
+                assert!(io(http.read_line(&mut request)).await.unwrap() > 0);
+            }
+            let path = request.lines().next().unwrap();
+            eprintln!("snapshot {path}");
+            assert!(path.starts_with("GET ") && path.contains("BTC_USDT"));
+            if self.gate {
+                assert!(path.contains("order_book") && path.contains("with_id=true"));
+            } else {
+                assert!(path.contains("/depth/"));
+            }
+            http.into_inner()
+        }
+
+        async fn snapshot(&self, nonce: i64) {
+            self.respond(self.request().await, nonce).await;
+        }
+
+        async fn respond(&self, mut http: TcpStream, nonce: i64) {
+            let body = if self.gate {
+                json!({"current":TS/1000,"id":nonce,"bids":[{"p":"100","s":2}],
+                    "asks":[{"p":"104","s":3},{"p":"105","s":4}]})
+            } else {
+                json!({"success":true,"code":0,"data":{"timestamp":TS,"version":nonce,
+                    "bids":[[100,2,1]],"asks":[[104,3,1],[105,4,1]]}})
+            }
+            .to_string();
+            let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len());
+            http.write_all(response.as_bytes()).await.unwrap();
+        }
+    }
+
+    impl Market {
+        async fn watch(&mut self) -> ccxt_pro::Result<OrderBook> {
+            let result = io(async {
+                match self {
+                    Self::Gate(ex) => ex.watch_order_book(SYMBOL, Some(20), ()).await,
+                    Self::Mexc(ex) => ex.watch_order_book(SYMBOL, Some(20), ()).await,
+                }
+            })
+            .await;
+            eprintln!(
+                "watch returned {:?}",
+                result
+                    .as_ref()
+                    .map(|ob| (ob.nonce, ob.timestamp, &ob.bids, &ob.asks))
+            );
+            result
+        }
+    }
+
+    fn check(ob: OrderBook, last: i64, size: i64) {
+        assert_eq!(ob.symbol.as_deref(), Some(SYMBOL));
+        assert_eq!(ob.nonce, Some(last));
+        assert_eq!(ob.timestamp, Some(TS + last));
+        assert_eq!(ob.bids, [[101., size as f64], [100., 2.]]);
+        assert_eq!(ob.asks, [[105., 4.]]);
+    }
+
+    async fn run(gate: bool, first: i64) {
+        let (fx, mut market) = Fixture::new(gate).await;
+        let (ob, mut peer) = tokio::join!(market.watch(), async {
+            let mut peer = fx.subscribe().await;
+            fx.delta(&mut peer, first, 103, 7).await;
+            fx.snapshot(100).await;
+            peer
+        });
+        check(ob.unwrap(), 103, 7);
+        fx.delta(&mut peer, 101, 103, 99).await;
+        fx.delta(&mut peer, 104, 104, 8).await;
+        check(market.watch().await.unwrap(), 104, 8);
+        fx.delta(&mut peer, 106, 106, 9).await;
+        assert!(market.watch().await.unwrap_err().is("ChecksumError"));
+        let (ob, ()) = tokio::join!(market.watch(), async {
+            fx.ack(&mut peer).await;
+            fx.delta(&mut peer, 111, 112, 10).await;
+            fx.snapshot(110).await;
+        });
+        check(ob.unwrap(), 112, 10);
+        peer.close(None).await.unwrap();
+        assert!(market.watch().await.unwrap_err().is("NetworkError"));
+        // The next delta *looks* contiguous with the old book. It must still
+        // wait for its own snapshot and not inherit levels from the old socket.
+        let (ob, _new_peer) = tokio::join!(market.watch(), async {
+            let mut peer = fx.subscribe().await;
+            fx.delta(&mut peer, 113, 114, 11).await;
+            fx.snapshot(112).await;
+            peer
+        });
+        check(ob.unwrap(), 114, 11);
+        drop_client(&fx.url);
+    }
+
+    #[tokio::test]
+    async fn gate_next_sequence() {
+        run(true, 101).await;
+    }
+    #[tokio::test]
+    async fn gate_overlap() {
+        run(true, 100).await;
+    }
+    #[tokio::test]
+    async fn mexc_batch() {
+        run(false, 101).await;
+    }
+
+    #[tokio::test]
+    async fn behind_snapshot_is_bounded_and_next_call_resubscribes() {
+        for gate in [true, false] {
+            let (fx, mut market) = Fixture::new(gate).await;
+            let (ob, mut peer) = tokio::join!(market.watch(), async {
+                let mut peer = fx.subscribe().await;
+                fx.delta(&mut peer, 105, 106, 7).await;
+                for _ in 0..3 {
+                    fx.snapshot(100).await;
+                }
+                peer
+            });
+            assert!(ob.unwrap_err().message.contains("failed to synchronize"));
+            let (ob, ()) = tokio::join!(market.watch(), async {
+                fx.ack(&mut peer).await;
+                fx.delta(&mut peer, 111, 112, 10).await;
+                fx.snapshot(100).await;
+                fx.snapshot(110).await;
+            });
+            check(ob.unwrap(), 112, 10);
+            drop_client(&fx.url);
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_http_cannot_publish_after_ws_disconnect() {
+        for gate in [true, false] {
+            let (fx, mut market) = Fixture::new(gate).await;
+            let (ob, ()) = tokio::join!(market.watch(), async {
+                let mut peer = fx.subscribe().await;
+                fx.delta(&mut peer, 101, 103, 7).await;
+                let http = fx.request().await;
+                peer.close(None).await.unwrap();
+                io(async {
+                    while get_client(&fx.url).is_some() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await;
+                fx.respond(http, 100).await;
+            });
+            assert!(ob.unwrap_err().is("NetworkError"));
+            let (ob, _peer) = tokio::join!(market.watch(), async {
+                let mut peer = fx.subscribe().await;
+                fx.delta(&mut peer, 104, 104, 9).await;
+                fx.snapshot(103).await;
+                peer
+            });
+            check(ob.unwrap(), 104, 9);
+            drop_client(&fx.url);
+        }
+    }
+
+    #[tokio::test]
+    async fn mexc_checks_every_buffered_range() {
+        let (fx, mut market) = Fixture::new(false).await;
+        let Market::Mexc(ex) = &mut market else {
+            unreachable!()
+        };
+        std::sync::Arc::make_mut(&mut ex.options).insert(
+            "watchOrderBook".into(),
+            Value::from(json!({"snapshotDelay":2,"snapshotMaxRetries":1})),
+        );
+        let (ob, mut peer) = tokio::join!(market.watch(), async {
+            let mut peer = fx.subscribe().await;
+            fx.delta(&mut peer, 101, 101, 3).await;
+            fx.delta(&mut peer, 103, 103, 7).await;
+            fx.delta(&mut peer, 104, 104, 8).await;
+            fx.snapshot(100).await;
+            peer
+        });
+        assert!(ob.unwrap_err().message.contains("failed to synchronize"));
+        let (ob, ()) = tokio::join!(market.watch(), async {
+            fx.ack(&mut peer).await;
+            fx.delta(&mut peer, 100, 110, 45).await;
+            fx.delta(&mut peer, 109, 112, 13).await;
+            fx.delta(&mut peer, 112, 114, 19).await;
+            fx.snapshot(110).await;
+        });
+        check(ob.unwrap(), 114, 19);
+        drop_client(&fx.url);
+    }
+
+    #[tokio::test]
+    async fn gateway_dispatch_preserves_levels_timestamp_and_sequence() {
+        use ccxt_pro::{runtime::call_typed, ExchangeBase};
+        let args = [
+            Value::from(SYMBOL),
+            Value::from(20i64),
+            Value::from(json!({})),
+        ];
+        for gate in [true, false] {
+            let (fx, mut market) = Fixture::new(gate).await;
+            let (raw, _peer) = tokio::join!(
+                io(async {
+                    match &mut market {
+                        Market::Gate(ex) => {
+                            call_typed(ex.call_dynamic("watch_order_book", &args)).await
+                        }
+                        Market::Mexc(ex) => {
+                            call_typed(ex.call_dynamic("watch_order_book", &args)).await
+                        }
+                    }
+                }),
+                async {
+                    let mut peer = fx.subscribe().await;
+                    fx.delta(&mut peer, 101, 103, 7).await;
+                    fx.snapshot(100).await;
+                    peer
+                }
+            );
+            let data = Json::from(raw.unwrap());
+            assert_eq!(data["timestamp"].as_u64(), Some((TS + 103) as u64));
+            assert_eq!(data["nonce"].as_u64(), Some(103));
+            assert_eq!(data["bids"][0][0].as_f64(), Some(101.0));
+            assert_eq!(data["asks"][0][0].as_f64(), Some(105.0));
+            drop_client(&fx.url);
+        }
+    }
+
+    #[tokio::test]
+    async fn gate_muted_checksum_still_rebuilds_on_gap() {
+        let (fx, mut market) = Fixture::new(true).await;
+        let Market::Gate(ex) = &mut market else {
+            unreachable!()
+        };
+        std::sync::Arc::make_mut(&mut ex.options).insert(
+            "watchOrderBook".into(),
+            Value::from(json!({"checksum":false})),
+        );
+        let (ob, mut peer) = tokio::join!(market.watch(), async {
+            let mut peer = fx.subscribe().await;
+            fx.delta(&mut peer, 101, 103, 7).await;
+            fx.snapshot(100).await;
+            peer
+        });
+        check(ob.unwrap(), 103, 7);
+        fx.delta(&mut peer, 109, 110, 15).await;
+        let (ob, ()) = tokio::join!(market.watch(), fx.snapshot(108));
+        check(ob.unwrap(), 110, 15);
+        drop_client(&fx.url);
+    }
+
+    #[tokio::test]
+    async fn deltas_arriving_during_the_rest_request_precede_publication() {
+        for gate in [true, false] {
+            let (fx, mut market) = Fixture::new(gate).await;
+            let (ob, _peer) = tokio::join!(market.watch(), async {
+                let mut peer = fx.subscribe().await;
+                fx.delta(&mut peer, 101, 103, 7).await;
+                let http = fx.request().await;
+                fx.delta(&mut peer, 104, 105, 13).await;
+                barrier(&mut peer).await;
+                // The reader's control pong proves it consumed the preceding delta.
+                fx.respond(http, 100).await;
+                peer
+            });
+            check(ob.unwrap(), 105, 13);
+            drop_client(&fx.url);
+        }
+    }
+}

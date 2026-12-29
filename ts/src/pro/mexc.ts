@@ -3,7 +3,7 @@
 
 import { sha256 } from '@noble/hashes/sha2.js';
 import mexcRest from '../mexc.js';
-import { ArgumentsRequired, AuthenticationError, NotSupported, ExchangeError } from '../base/errors.js';
+import { ArgumentsRequired, AuthenticationError, NotSupported, ExchangeError, ChecksumError } from '../base/errors.js';
 import { ArrayCache, ArrayCacheBySymbolById, ArrayCacheBySymbolBySide, ArrayCacheByTimestamp } from '../base/ws/Cache.js';
 import type { Int, List, OHLCV, Str, OrderBook, Order, Trade, Ticker, Balances, Dict, NullableDict, Tickers, Strings, FundingRate, Fee, Market, MarketInterface, Position } from '../base/types.js';
 import type { WsOrderBook } from '../base/ws/OrderBook.js';
@@ -71,7 +71,6 @@ export default class mexc extends mexcRest {
                     '1M': 'Month1',
                 },
                 'watchOrderBook': {
-                    'snapshotDelay': 25,
                     'snapshotMaxRetries': 3,
                 },
                 'listenKey': undefined,
@@ -820,6 +819,11 @@ export default class mexc extends mexcRest {
             const spotOrderbook = await this.watchSpotPublic (spotChannel, messageHash, paramsFrequency) as WsOrderBook;
             return spotOrderbook.limit ();
         } else {
+            const url: string = this.urls['api']['ws']['swap'];
+            const client = this.client (url);
+            if (!(messageHash in client.subscriptions) && (symbol in this.orderbooks)) {
+                delete this.orderbooks[symbol];
+            }
             const channel = 'sub.depth';
             const requestParams: Dict = {
                 'symbol': market['id'],
@@ -849,27 +853,30 @@ export default class mexc extends mexcRest {
     }
 
     override getCacheIndex (orderbook: NullableDict, cache: List): number {
-        // return the first index of the cache that can be applied to the orderbook or -1 if not possible
-        const nonce = this.safeInteger (orderbook, 'nonce');
-        const firstDelta = this.safeDict (cache, 0);
-        const firstDeltaNonce = this.safeIntegerN (firstDelta, [ 'r', 'version', 'fromVersion' ]);
-        if ((nonce === undefined) || (firstDeltaNonce === undefined)) {
+        // A batch is usable when it spans the next update, including the
+        // exact boundary where the snapshot ends just before the first batch.
+        let nonce = this.safeInteger (orderbook, 'nonce');
+        if (nonce === undefined) {
             return -1;
         }
-        if ((nonce !== undefined) && (firstDeltaNonce !== undefined) && (nonce < firstDeltaNonce - 1)) {
-            return -1;
-        }
-        for (let i = 0; i < cache.length; i++) {
+        const length = cache.length;
+        let start = length;
+        for (let i = 0; i < length; i++) {
             const delta = this.safeDict (cache, i);
-            const deltaNonce = this.safeIntegerN (delta, [ 'r', 'version', 'fromVersion' ]);
-            if (deltaNonce === undefined) {
-                continue;
+            const first = this.safeIntegerN (delta, [ 'begin', 'fromVersion', 'r', 'version' ]);
+            const last = this.safeIntegerN (delta, [ 'end', 'toVersion', 'r', 'version' ]);
+            const version = this.safeInteger (delta, 'version');
+            if (((version !== undefined) && (last !== version)) || (first === undefined) || (last === undefined) || (first > last) || (first > nonce + 1)) {
+                return -1;
             }
-            if (deltaNonce >= nonce) {
-                return i;
+            if (last > nonce) {
+                if (start === length) {
+                    start = i;
+                }
+                nonce = last;
             }
         }
-        return cache.length;
+        return start;
     }
 
     handleOrderBook (client: Client, message: Dict): void {
@@ -940,7 +947,9 @@ export default class mexc extends mexcRest {
         //      }
         // }
         //
-        const data = this.safeDictN (message, [ 'd', 'data', 'publicAggreDepths' ]);
+        const rawDelta = this.safeDictN (message, [ 'd', 'data', 'publicAggreDepths' ], {});
+        const timestamp = this.safeIntegerN (message, [ 't', 'ts', 'sendTime' ]);
+        const data = this.extend (rawDelta, { 'timestamp': timestamp });
         const marketId = this.safeString2 (message, 's', 'symbol');
         const symbol = this.safeSymbol (marketId);
         const messageHash = 'orderbook:' + symbol;
@@ -951,31 +960,33 @@ export default class mexc extends mexcRest {
         }
         const storedOrderBook = this.orderbooks[symbol];
         const nonce = this.safeInteger (storedOrderBook, 'nonce');
-        let shouldReturn = false;
         if (nonce === undefined) {
             const cache: List = storedOrderBook.cache;
             const cacheLength = this.parseToInt (cache.length);
-            const snapshotDelay = this.parseToInt (this.handleOption ('watchOrderBook', 'snapshotDelay', 25));
+            // Contract pushes may batch many updates or go quiet after the first frame.
+            const isSwap = this.safeString (message, 'channel') === 'push.depth';
+            const defaultDelay = isSwap ? 0 : 25;
+            const snapshotDelay = this.parseToInt (this.handleOption ('watchOrderBook', 'snapshotDelay', defaultDelay));
             if (cacheLength === snapshotDelay) {
                 this.spawn (this.loadOrderBook, client, messageHash, symbol, limit, {});
             }
             storedOrderBook.cache.push (data);
             return;
         }
-        try {
-            this.handleBookDelta (storedOrderBook, data);
-            const timestamp = this.safeIntegerN (message, [ 't', 'ts', 'sendTime' ]);
-            storedOrderBook['timestamp'] = timestamp;
-            storedOrderBook['datetime'] = this.iso8601 (timestamp);
-        } catch (e) {
+        const first = this.safeIntegerN (data, [ 'begin', 'fromVersion', 'r', 'version' ]);
+        const last = this.safeIntegerN (data, [ 'end', 'toVersion', 'r', 'version' ]);
+        if ((last !== undefined) && (last <= nonce)) {
+            return;
+        }
+        const version = this.safeInteger (data, 'version');
+        if (((version !== undefined) && (last !== version)) || (first === undefined) || (last === undefined) || (first > last) || (first > nonce + 1)) {
             delete client.subscriptions[messageHash];
-            client.reject (e, messageHash);
-            // return;
-            shouldReturn = true;
+            storedOrderBook['nonce'] = undefined;
+            storedOrderBook.cache = [];
+            client.reject (new ChecksumError (this.id + ' ' + symbol + ' order book sequence gap'), messageHash);
+            return;
         }
-        if (shouldReturn) {
-            return; // go requirement
-        }
+        this.handleBookDelta (storedOrderBook, data);
         client.resolve (storedOrderBook, messageHash);
     }
 
@@ -1001,13 +1012,14 @@ export default class mexc extends mexcRest {
 
     override handleBookDelta (orderbook: WsOrderBook, delta: Dict | List | undefined): void {
         const existingNonce = this.safeInteger (orderbook, 'nonce');
-        const deltaNonce = this.safeIntegerN (delta, [ 'r', 'version', 'fromVersion' ]);
-        if ((deltaNonce !== undefined) && (existingNonce !== undefined) && (deltaNonce < existingNonce)) {
-            // even when doing < comparison, this happens: https://app.travis-ci.com/github/ccxt/ccxt/builds/269234741#L1809
-            // so, we just skip old updates
+        const deltaNonce = this.safeIntegerN (delta, [ 'end', 'toVersion', 'r', 'version' ]);
+        if ((deltaNonce === undefined) || ((existingNonce !== undefined) && (deltaNonce <= existingNonce))) {
             return;
         }
         orderbook['nonce'] = deltaNonce;
+        const timestamp = this.safeInteger (delta, 'timestamp');
+        orderbook['timestamp'] = timestamp;
+        orderbook['datetime'] = this.iso8601 (timestamp);
         const asks = this.safeList (delta, 'asks', []);
         const bids = this.safeList (delta, 'bids', []);
         const asksOrderSide = orderbook['asks'];

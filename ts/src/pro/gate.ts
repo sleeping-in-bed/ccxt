@@ -719,37 +719,52 @@ export default class gate extends gateRest {
             return;
         } else if ((deltaEnd !== undefined) && (nonce >= deltaEnd)) {
             return;
-        } else if ((deltaStart !== undefined) && (nonce !== undefined) && (nonce >= deltaStart - 1)) {
+        } else if ((deltaStart !== undefined) && (deltaEnd !== undefined) && (deltaStart <= deltaEnd) && (nonce >= deltaStart - 1)) {
             this.handleBookDelta (storedOrderBook, delta);
         } else {
-            delete client.subscriptions[messageHash];
             storedOrderBook['nonce'] = undefined;
             storedOrderBook.cache = [];
+            // Muting the checksum error still requires a new snapshot.
             const checksum: Bool = this.handleOption ('watchOrderBook', 'checksum', true);
-            if (checksum === true) {
+            if (checksum === false) {
+                const subscription = this.safeDict (client.subscriptions, messageHash);
+                const limit = this.safeInteger (subscription, 'limit');
+                storedOrderBook.cache.push (delta);
+                this.spawn (this.loadOrderBook, client, messageHash, symbol, limit, {});
+            } else {
+                delete client.subscriptions[messageHash];
                 const error = new ChecksumError (this.id + ' ' + this.orderbookChecksumMessage (symbol));
                 client.reject (error, messageHash);
             }
+            return;
         }
         client.resolve (storedOrderBook, messageHash);
     }
 
-    override getCacheIndex (orderBook: NullableDict, cache: List): number {
-        const nonce = this.safeInteger (orderBook, 'nonce');
-        const firstDelta = this.safeDict (cache, 0);
-        const firstDeltaStart = this.safeInteger (firstDelta, 'U');
-        if ((nonce !== undefined) && (firstDeltaStart !== undefined) && (nonce < firstDeltaStart)) {
+    override getCacheIndex (orderbook: NullableDict, cache: List): number {
+        // A batch is usable when it spans the next update, including the
+        // exact boundary where the snapshot ends just before the first batch.
+        let nonce = this.safeInteger (orderbook, 'nonce');
+        if (nonce === undefined) {
             return -1;
         }
-        for (let i = 0; i < cache.length; i++) {
+        const length = cache.length;
+        let start = length;
+        for (let i = 0; i < length; i++) {
             const delta = this.safeDict (cache, i);
-            const deltaStart = this.safeInteger (delta, 'U');
-            const deltaEnd = this.safeInteger (delta, 'u');
-            if ((nonce !== undefined) && (deltaStart !== undefined) && (deltaEnd !== undefined) && (nonce >= deltaStart - 1) && (nonce < deltaEnd)) {
-                return i;
+            const first = this.safeInteger (delta, 'U');
+            const last = this.safeInteger (delta, 'u');
+            if ((first === undefined) || (last === undefined) || (first > last) || (first > nonce + 1)) {
+                return -1;
+            }
+            if (last > nonce) {
+                if (start === length) {
+                    start = i;
+                }
+                nonce = last;
             }
         }
-        return cache.length;
+        return start;
     }
 
     handleBidAsks (bookSide: OrderBookSide, bidAsks: List): void {
@@ -766,10 +781,15 @@ export default class gate extends gateRest {
     }
 
     override handleBookDelta (orderbook: WsOrderBook, delta: Dict | List | undefined): void {
+        const nonce = this.safeInteger (orderbook, 'nonce');
+        const last = this.safeInteger (delta, 'u');
+        if ((last !== undefined) && (nonce !== undefined) && (last <= nonce)) {
+            return;
+        }
         const timestamp = this.safeInteger (delta, 't');
         orderbook['timestamp'] = timestamp;
         orderbook['datetime'] = this.iso8601 (timestamp);
-        orderbook['nonce'] = this.safeInteger (delta, 'u');
+        orderbook['nonce'] = last;
         const bids = this.safeList (delta, 'b', []);
         const asks = this.safeList (delta, 'a', []);
         const sides: Dict = orderbook;

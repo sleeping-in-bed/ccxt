@@ -954,6 +954,106 @@
         ],
         "watchOrderBook": [
             {
+                "description": "perpetual snapshot at 100 followed by a batch covering 101 through 103",
+                "input": [
+                    "BTC/USDT:USDT"
+                ],
+                "url": "wss://fx-ws.gateio.ws/v4/ws/usdt",
+                "messages": [
+                    {
+                        "id": 1,
+                        "channel": "futures.order_book_update",
+                        "event": "subscribe",
+                        "result": {
+                            "status": "success"
+                        }
+                    },
+                    {
+                        "channel": "futures.order_book_update",
+                        "event": "update",
+                        "result": {
+                            "t": 1780000000103,
+                            "s": "BTC_USDT",
+                            "U": 101,
+                            "u": 103,
+                            "b": [
+                                {
+                                    "p": "101",
+                                    "s": 7
+                                }
+                            ],
+                            "a": [
+                                {
+                                    "p": "104",
+                                    "s": 0
+                                }
+                            ]
+                        }
+                    }
+                ],
+                "httpResponse": {
+                    "current": 1780000000,
+                    "id": 100,
+                    "bids": [
+                        {
+                            "p": "100",
+                            "s": 2
+                        }
+                    ],
+                    "asks": [
+                        {
+                            "p": "104",
+                            "s": 3
+                        },
+                        {
+                            "p": "105",
+                            "s": 4
+                        }
+                    ]
+                },
+                "sentMessages": [
+                    {
+                        "id": 1,
+                        "time": 1786540560,
+                        "channel": "futures.order_book_update",
+                        "event": "subscribe",
+                        "payload": [
+                            "BTC_USDT",
+                            "100ms",
+                            "100"
+                        ]
+                    }
+                ],
+                "sentSkipKeys": [
+                    "time",
+                    "id"
+                ],
+                "parsedResponses": [
+                    {
+                        "bids": [
+                            [
+                                101,
+                                7
+                            ],
+                            [
+                                100,
+                                2
+                            ]
+                        ],
+                        "asks": [
+                            [
+                                105,
+                                4
+                            ]
+                        ],
+                        "nonce": 103,
+                        "symbol": "BTC/USDT:USDT",
+                        "datetime": "2026-05-28T20:26:40.103Z",
+                        "timestamp": 1780000000103
+                    }
+                ]
+            },
+            {
                 "description": "spot orderbook depth 5",
                 "input": [
                     "BTC/USDT",

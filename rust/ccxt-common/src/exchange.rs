@@ -1824,7 +1824,7 @@ pub trait ExchangeRuntime: crate::exchange_generated::ExchangeBase {
                         eprintln!("[wsdrain] {}", method);
                     }
                     if method == "load_order_book" {
-                        self.ws_load_order_book(args).await;
+                        self.ws_load_order_book(client.clone(), args).await;
                     } else {
                         let _ = self.dispatch_to_derived(&method, &args).await;
                     }
@@ -1874,9 +1874,10 @@ pub trait ExchangeRuntime: crate::exchange_generated::ExchangeBase {
     /// Base `loadOrderBook`: fetch the REST depth snapshot, splice the buffered
     /// WS cache onto it, and resolve the watcher. Venues spawn this after
     /// buffering enough deltas (bitstamp, …). Runs in the drive loop so it can
-    /// reach the venue's `get_cache_index` / `handle_deltas` overrides.
+    /// reach the venue's `get_cache_index` / `handle_book_delta` overrides.
     fn ws_load_order_book(
         &mut self,
+        socket: Arc<crate::pro::ws_client::ClientState>,
         args: Vec<Value>,
     ) -> impl ::std::future::Future<Output = ()> + Send { async move {
         let client = args.get(0).cloned().unwrap_or(Value::Null);
@@ -1884,42 +1885,65 @@ pub trait ExchangeRuntime: crate::exchange_generated::ExchangeBase {
         let symbol = args.get(2).cloned().unwrap_or(Value::Null);
         let limit = args.get(3).cloned().unwrap_or(Value::Null);
         let params = args.get(4).cloned().unwrap_or(Value::Map(indexmap::IndexMap::new()));
-        let err = |id: &Value| Value::Str(format!(
-            "[ExchangeError] {} loadOrderBook() failed to synchronize",
-            id.as_str().unwrap_or("")).into());
-        let client_handle = crate::pro::ws_client::ClientHandle::from_value(&client);
-        if !crate::pro::cache::CacheStore::has(&self.orderbooks, &symbol) {
-            client_handle.reject(err(&self.id), message_hash.as_str());
+        let mut handle = crate::pro::ws_client::ClientHandle::from_value(&client);
+        let Some(hash) = message_hash.as_str() else { return };
+        let Some(mut book) = crate::pro::cache::CacheStore::at(&self.orderbooks, &symbol) else {
+            handle.reject(Value::from("[ExchangeError] order book not initialized"), Some(hash));
             return;
-        }
-        let max_retries: i64 = 3;
-        let mut tries = 0;
-        while tries < max_retries {
-            let mut book: Option<crate::pro::order_book::Book> = crate::pro::cache::CacheStore::at(&self.orderbooks, &symbol);
-            let snapshot = self
-                .dispatch_to_derived("fetch_rest_order_book_safe",
-                    &[symbol.clone(), limit.clone(), params.clone()])
-                .await
-                .unwrap_or(Value::Null);
-            // the deltas buffered while the snapshot was fetched
-            let cache = Value::Arr(crate::pro::order_book::BookSlot::cache_items(&book));
-            let index = self
-                .dispatch_to_derived("get_cache_index", &[snapshot.clone(), cache.clone()])
-                .await;
-            let idx = match index { Some(Value::Int(n)) => n, _ => -1 };
-            if idx >= 0 {
-                crate::pro::order_book::BookSlot::reset(&mut book, snapshot);
-                let items = crate::pro::order_book::BookSlot::cache_items(&book);
-                let deltas: Vec<Value> = items.iter().skip(idx as usize).cloned().collect();
+        };
+        let max_retries = self.options.get("watchOrderBook")
+            .and_then(|o| o.at("snapshotMaxRetries").as_i64()).unwrap_or(3);
+        let result = crate::runtime::call_typed(async {
+            for _ in 0..max_retries {
+                // A synchronous snapshot never stopped the driver. In particular,
+                // preloaded replay frames belong to subsequent watch calls.
+                let snapshot = {
+                    let request = [symbol.clone(), limit.clone(), params.clone()];
+                    let mut fetch = self.call_dynamic("fetch_rest_order_book_safe", &request);
+                    match futures::poll!(&mut fetch) {
+                        std::task::Poll::Ready(snapshot) => snapshot,
+                        std::task::Poll::Pending => {
+                            let snapshot = fetch.await;
+                            // Include frames received while HTTP suspended the driver.
+                            let Some(backlog) = socket.snapshot_backlog() else {
+                                panic!("[NetworkError] order book socket closed during snapshot");
+                            };
+                            for frame in backlog {
+                                self.ws_handle_message(&mut handle, frame).await;
+                            }
+                            snapshot
+                        }
+                    }
+                };
+                let cache = book.cache_items();
+                let index = self.call_dynamic("get_cache_index",
+                    &[snapshot.clone(), Value::Arr(cache.clone())]).await;
+                let Some(start) = index.as_i64().and_then(|n| usize::try_from(n).ok()) else { continue };
+                let Some(deltas) = cache.get(start..) else { continue };
+                book.reset(snapshot);
                 let stored = Value::from(&book);
-                self.dispatch_to_derived("handle_deltas", &[stored.clone(), Value::from(deltas)]).await;
-                crate::pro::order_book::BookSlot::set_book_meta(&mut book, "cache", Value::from(Vec::<Value>::new()));
-                client_handle.resolve(stored, message_hash.as_str());
-                return;
+                // Exchange.handleBookDeltas dispatches each full update to the venue.
+                // handleDeltas instead expects one side and cannot advance the nonce.
+                for delta in deltas {
+                    self.call_dynamic("handle_book_delta", &[stored.clone(), delta.clone()]).await;
+                }
+                book.set_book_meta("cache", Value::from(Vec::<Value>::new()));
+                return stored;
             }
-            tries += 1;
+            panic!("[ExchangeError] loadOrderBook() failed to synchronize after {max_retries} tries");
+        }).await;
+        if !crate::pro::ws_client::get_client(&socket.url).is_some_and(|c| Arc::ptr_eq(&socket, &c)) {
+            crate::pro::cache::CacheStore::forget(&mut self.orderbooks, &symbol);
+            panic!("[NetworkError] order book socket closed during snapshot");
         }
-        client_handle.reject(err(&self.id), message_hash.as_str());
+        match result {
+            Ok(stored) => { handle.resolve(stored, Some(hash)); }
+            Err(err) => {
+                crate::pro::cache::CacheStore::forget(&mut self.orderbooks, &symbol);
+                handle.remove_subscription(Some(hash));
+                handle.reject(err, Some(hash));
+            }
+        }
     } }
 
     fn watch<'a>(

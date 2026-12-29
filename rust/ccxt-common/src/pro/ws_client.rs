@@ -397,6 +397,16 @@ impl ClientState {
         });
     }
 
+    /// Drain only frames already queued on the original connection. A busy
+    /// stream must not keep extending the snapshot replay indefinitely.
+    pub(crate) fn snapshot_backlog(&self) -> Option<VecDeque<Value>> {
+        let generation = self.gen_rx.clone();
+        self.with(move |c| {
+            if c.closed || !generation.same_channel(&c.handle.gen_rx) { return None; }
+            Some(std::mem::take(&mut c.incoming))
+        })
+    }
+
     /// Await the next inbound message. `None` once the socket is closed and
     /// the backlog is drained. The waiter is armed before the queue is read, so
     /// a resolve/push racing the await is never lost.
