@@ -2315,7 +2315,7 @@ impl Bybit {
             }
             let mut balance: crate::value::Dict = self.safe_dict_or(&(std::sync::Arc::clone(&self.balance)), &(account.clone()), Value::Null);
             { let __key = ("info").to_string(); let __item = (if let Some(__a) = info.clone() { Value::Arr(__a) } else { Value::Null }); std::sync::Arc::make_mut(&mut balance).insert(__key, __item); }
-            let timestamp: Option<i64> = self.safe_integer_k(&(message.clone()), "ts", &[]).as_i64();
+            let timestamp: Option<i64> = self.safe_integer2(&(message.clone()), Value::from("ts"), Value::from("creationTime"), &[]).as_i64();
             { let __key = ("timestamp").to_string(); let __item = Value::from(timestamp); std::sync::Arc::make_mut(&mut balance).insert(__key, __item); }
             { let __key = ("datetime").to_string(); let __item = self.iso8601(&(timestamp)); std::sync::Arc::make_mut(&mut balance).insert(__key, __item); }
             { let __key = (account.clone()).unwrap_or_default(); let __item = Value::from(self.safe_balance(&(balance.clone()))); std::sync::Arc::make_mut(&mut self.balance).insert(__key, __item); }
@@ -2323,7 +2323,7 @@ impl Bybit {
             { (client.clone()).resolve(self.balance.get((account.clone()).as_deref().unwrap_or("")).cloned().unwrap_or(Value::Null), Some((messageHash.clone()).as_str())); };
         } else {
             { let __key = ("info").to_string(); let __item = (if let Some(__a) = info.clone() { Value::Arr(__a) } else { Value::Null }); std::sync::Arc::make_mut(&mut self.balance).insert(__key, __item); }
-            let timestamp: Option<i64> = self.safe_integer_k(&(message.clone()), "ts", &[]).as_i64();
+            let timestamp: Option<i64> = self.safe_integer2(&(message.clone()), Value::from("ts"), Value::from("creationTime"), &[]).as_i64();
             { let __key = ("timestamp").to_string(); let __item = Value::from(timestamp); std::sync::Arc::make_mut(&mut self.balance).insert(__key, __item); }
             { let __key = ("datetime").to_string(); let __item = self.iso8601(&(timestamp)); std::sync::Arc::make_mut(&mut self.balance).insert(__key, __item); }
             self.balance = self.safe_balance(&(std::sync::Arc::clone(&self.balance)));
