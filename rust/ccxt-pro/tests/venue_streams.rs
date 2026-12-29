@@ -1119,3 +1119,32 @@ mod depth {
         }
     }
 }
+
+#[test]
+fn mexc_balance_uses_envelope_time_only_when_row_time_is_missing() {
+    use ccxt_pro::pro::ws_client::{client_value, ClientHandle};
+    const URL: &str = "ws://127.0.0.1:1/mexc-balance-time";
+    let mut ex = Mexc::new(Value::from(json!({})));
+    let client = ClientHandle::from_value(&client_value(URL));
+    let at = 1_775_666_788_900_i64;
+    for (envelope, row, expected) in [
+        (json!({"ts":at}), json!({}), Some(at)),
+        (json!({"createTime":at}), json!({}), Some(at)),
+        (json!({"ts":at}), json!({"time":at-1}), Some(at - 1)),
+        (json!({}), json!({}), None),
+    ] {
+        let mut event = envelope;
+        let mut data = json!({"currency":"USDT","availableBalance":"11.0","frozenBalance":"0.01"});
+        data.as_object_mut()
+            .unwrap()
+            .extend(row.as_object().unwrap().clone());
+        event["channel"] = json!("push.personal.asset");
+        event["data"] = data;
+        let Value::Dict(message) = Value::from(event) else {
+            unreachable!()
+        };
+        ex.handle_balance(client.clone(), message);
+        assert_eq!(ex.balance["swap"].at("timestamp").as_i64(), expected);
+    }
+    drop_client(URL);
+}

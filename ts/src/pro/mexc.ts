@@ -1896,7 +1896,7 @@ export default class mexc extends mexcRest {
         const messageHash = 'balance:' + type;
         const data = this.safeDictN (message, [ 'data', 'privateAccount' ]);
         const futuresTimestamp = this.safeInteger2 (message, 'ts', 'createTime');
-        const timestamp = this.safeInteger2 (data, 'time', futuresTimestamp);
+        const timestamp = this.safeInteger (data, 'time', futuresTimestamp);
         if (!(type in this.balance)) {
             this.balance[type] = {};
         }
