@@ -1834,7 +1834,7 @@ impl Mexc {
         let mut messageHash: String = format!("{}{}", "balance:", (type_var.clone()).as_deref().unwrap_or(""));
         let mut data: Option<crate::value::Dict> = self.safe_dict_n(&(message.clone()), Value::Arr(std::sync::Arc::new(vec![Value::from("data"), Value::from("privateAccount")])), &[]);
         let futuresTimestamp: Option<i64> = self.safe_integer2(&(message.clone()), Value::from("ts"), Value::from("createTime"), &[]).as_i64();
-        let timestamp: Option<i64> = self.safe_integer2(&(data.clone()), Value::from("time"), Value::from(futuresTimestamp), &[]).as_i64();
+        let timestamp: Option<i64> = self.safe_integer_k(&(data.clone()), "time", &[]).as_i64().or(futuresTimestamp);
         if !(self.balance.contains_key((type_var.clone()).as_deref().unwrap_or(""))) {
             { let __key = (type_var.clone()).unwrap_or_default(); let __item = Value::from(crate::value::Dict::default()); std::sync::Arc::make_mut(&mut self.balance).insert(__key, __item); }
         }
