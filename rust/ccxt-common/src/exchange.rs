@@ -2066,15 +2066,15 @@ pub trait ExchangeRuntime: crate::exchange_generated::ExchangeBase {
             fragments.sort();
             for fragment in &fragments {
                 if url.contains(fragment.as_str()) {
-                    return Ok(byUrl.get(*fragment).cloned().unwrap_or(Value::Null));
+                    return exact::catalog::mock(method, url, byUrl.get(*fragment).cloned().unwrap_or(Value::Null));
                 }
             }
             if let Some(first) = fragments.first() {
-                return Ok(byUrl.get(*first).cloned().unwrap_or(Value::Null));
+                return exact::catalog::mock(method, url, byUrl.get(*first).cloned().unwrap_or(Value::Null));
             }
         }
         if !matches!(self.mock_response, Value::Null) {
-            return Ok(self.mock_response.clone());
+            return exact::catalog::mock(method, url, self.mock_response.clone());
         }
         let proxy_defined = |v: &Value| matches!(v, Value::Str(s) if !s.is_empty());
         let used_proxies = [
@@ -2123,6 +2123,9 @@ pub trait ExchangeRuntime: crate::exchange_generated::ExchangeBase {
         let response_headers_value = Value::Map(response_headers.into_iter().collect());
         self.last_response_headers = response_headers_value.clone();
         let text   = resp.text().await?;
+        if (200..300).contains(&status) {
+            exact::catalog::observe(method, url, &text);
+        }
         timings_add(0, __http_t0.elapsed().as_nanos() as u64, 0);
         if self.is_verbose() {
             eprintln!("[ccxt] ← {status} {} bytes", text.len());

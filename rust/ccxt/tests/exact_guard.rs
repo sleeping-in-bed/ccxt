@@ -64,7 +64,9 @@ impl ExchangeBase for Signer {
 fn fixture(venue: &str, body: &str) -> (Signer, MarketRules) {
     let mut s = Signer {
         ex: Exchange::new(None),
-        params: json!({"symbol":"BTCUSDT","price":"47000.1","quantity":"2"}).into(),
+        params:
+            json!({"symbol":"BTCUSDT","price":"47000.1","quantity":"2","side":"BUY","type":"LIMIT"})
+                .into(),
         body: body.to_owned(),
         url: "https://offline.invalid/fapi/v1/order".into(),
         calls: 0,
@@ -82,7 +84,7 @@ fn fixture(venue: &str, body: &str) -> (Signer, MarketRules) {
         MarketRules::from_market(&ExchangeBase::market(&s, "BTC/USDT:USDT").unwrap()).unwrap();
     (s, rules)
 }
-const GOOD: &str = "symbol=BTCUSDT&price=47000.1&quantity=2";
+const GOOD: &str = "side=BUY&type=LIMIT&symbol=BTCUSDT&price=47000.1&quantity=2";
 
 #[tokio::test]
 async fn unsigned_change_never_reaches_signer() {
@@ -102,11 +104,11 @@ async fn unsigned_change_never_reaches_signer() {
 #[tokio::test]
 async fn drift_missing_or_duplicate_fields_do_not_reach_transport() {
     for body in [
-        "symbol=BTCUSDT&price=47000.1000000000001&quantity=2",
-        "symbol=BTCUSDT&price=47000.1&quantity=2.00000000000000000001",
-        "symbol=BTCUSDT&price=47000.1",
-        "symbol=BTCUSDT&price=47000.1&quantity=2&%71uantity=2",
-        "symbol=OTHER&price=47000.1&quantity=2",
+        "side=BUY&type=LIMIT&symbol=BTCUSDT&price=47000.1000000000001&quantity=2",
+        "side=BUY&type=LIMIT&symbol=BTCUSDT&price=47000.1&quantity=2.00000000000000000001",
+        "side=BUY&type=LIMIT&symbol=BTCUSDT&price=47000.1",
+        "side=BUY&type=LIMIT&symbol=BTCUSDT&price=47000.1&quantity=2&%71uantity=2",
+        "side=BUY&type=LIMIT&symbol=OTHER&price=47000.1&quantity=2",
     ] {
         let (mut ex, r) = fixture("binance", body);
         let order = r
@@ -195,4 +197,65 @@ async fn non_tick_precision_is_rejected_before_signing() {
         Err(SubmitError::NotSent(Reject::Unsupported))
     ));
     assert_eq!(ex.calls, 0);
+}
+
+#[tokio::test]
+async fn pm_instructions_must_survive_signing() {
+    let wanted="side=BUY&type=LIMIT&symbol=BTCUSDT&price=47000.1&quantity=2&timeInForce=GTX&reduceOnly=true&newClientOrderId=pm01";
+    for body in [
+        wanted.replace("reduceOnly=true", "reduceOnly=false"),
+        wanted.replace("&reduceOnly=true", ""),
+        wanted.replace("side=BUY", "side=SELL"),
+        wanted.replace("timeInForce=GTX", "timeInForce=GTC"),
+        wanted.replace("pm01", "pm02"),
+        wanted.replace("type=LIMIT", "type=MARKET"),
+        format!("{wanted}&positionSide=LONG"),
+        format!("{wanted}&closePosition=true"),
+    ] {
+        let (mut ex, r) = fixture("binance", &body);
+        ex.url = "https://offline.invalid/papi/v1/um/order".into();
+        ex.params =
+            json!({"symbol":"BTCUSDT","price":"47000.1","quantity":"2","type":"LIMIT","side":"BUY",
+            "timeInForce":"GTX","reduceOnly":true,"newClientOrderId":"pm01"})
+            .into();
+        let params = json!({"portfolioMargin":true,"reduceOnly":true,"timeInForce":"GTX","clientOrderId":"pm01"});
+        let result = r
+            .limit("binance", Side::Buy, "2", Unit::Base, "47000.1")
+            .unwrap()
+            .submit(&mut ex, params.into())
+            .await;
+        assert!(matches!(
+            result,
+            Err(SubmitError::NotSent(Reject::WireMismatch))
+        ));
+        assert_eq!(ex.calls, 1);
+        assert!(matches!(ex.last_request_url, Value::Null));
+    }
+}
+
+#[tokio::test]
+async fn pm_cannot_fall_back_to_fapi_or_mix_position_modes() {
+    let (mut ex, r) = fixture("binance", GOOD);
+    let intent = || {
+        r.limit("binance", Side::Buy, "2", Unit::Base, "47000.1")
+            .unwrap()
+    };
+    assert!(matches!(
+        intent()
+            .submit(
+                &mut ex,
+                json!({"reduceOnly":true,"positionSide":"SHORT"}).into()
+            )
+            .await,
+        Err(SubmitError::NotSent(Reject::InvalidParams))
+    ));
+    assert_eq!(ex.calls, 0);
+    assert!(matches!(
+        intent()
+            .submit(&mut ex, json!({"portfolioMargin":true}).into())
+            .await,
+        Err(SubmitError::NotSent(Reject::UnexpectedRequest))
+    ));
+    assert_eq!(ex.calls, 1);
+    assert!(matches!(ex.last_request_url, Value::Null));
 }

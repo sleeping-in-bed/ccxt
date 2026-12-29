@@ -1,8 +1,13 @@
-//! Opt-in, fail-closed submission of a single linear perpetual limit order.
+//! Opt-in, fail-closed submission of linear perpetual orders.
 //! Parse an authoritative market record before its decimal tokens become f64.
 //! Ordinary CCXT methods retain their existing signatures and behaviour.
+pub(super) mod catalog;
 mod decimal;
+mod native;
+mod reduction;
 mod wire;
+pub use catalog::{MarketCatalog, MarketTime};
+pub use reduction::{ShortMode, ShortReduction};
 
 use crate::{exchange_generated::ExchangeBase, ExchangeError, Value};
 pub use decimal::Decimal;
@@ -24,6 +29,7 @@ pub enum Side {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reject {
     InvalidDecimal,
+    ReferenceRequired,
     InvalidMarket,
     Unsupported,
     OffStep,
@@ -50,13 +56,20 @@ struct Precision {
     amount: Decimal,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-struct Range {
+#[derive(Default, Debug, Clone, Deserialize)]
+pub struct Range {
     min: Option<Decimal>,
     max: Option<Decimal>,
 }
 
 impl Range {
+    pub fn min(&self) -> Option<&Decimal> {
+        self.min.as_ref()
+    }
+    pub fn max(&self) -> Option<&Decimal> {
+        self.max.as_ref()
+    }
+
     fn matches(&self, raw: &Value) -> bool {
         agrees(raw.at("min"), self.min.as_ref()) && agrees(raw.at("max"), self.max.as_ref())
     }
@@ -92,6 +105,8 @@ pub struct MarketRules {
     contract_size: Decimal,
     precision: Precision,
     limits: Limits,
+    #[serde(skip)]
+    source: Option<catalog::Source>,
 }
 
 // A typed market can only be a consistency check. A float must never be
@@ -110,6 +125,21 @@ fn agrees(raw: &Value, expected: Option<&Decimal>) -> bool {
 }
 
 impl MarketRules {
+    fn check_raw(&self, raw: &Value) -> Result<(), Reject> {
+        let precision = raw.at("precision");
+        let limits = raw.at("limits");
+        if !agrees(raw.at("contractSize"), Some(self.contract_size()))
+            || !agrees(precision.at("price"), Some(self.price_tick()))
+            || !agrees(precision.at("amount"), Some(self.amount_step()))
+            || !self.limits.amount.matches(limits.at("amount"))
+            || !self.limits.price.matches(limits.at("price"))
+            || !self.limits.cost.matches(limits.at("cost"))
+        {
+            return Err(Reject::MarketChanged);
+        }
+        Ok(())
+    }
+
     pub fn from_json(bytes: &[u8]) -> Result<Self, Reject> {
         serde_json::from_slice(bytes).map_err(|_| Reject::InvalidMarket)
     }
@@ -131,6 +161,19 @@ impl MarketRules {
             return Err(Reject::PrecisionLoss);
         }
         Self::from_json(serde_json::Value::from(raw).to_string().as_bytes())
+    }
+
+    pub fn amount_limits(&self) -> &Range {
+        &self.limits.amount
+    }
+    pub fn price_limits(&self) -> &Range {
+        &self.limits.price
+    }
+    pub fn cost_limits(&self) -> &Range {
+        &self.limits.cost
+    }
+    pub fn market_time(&self) -> Option<MarketTime> {
+        self.source.as_ref().map(|s| s.time)
     }
 
     pub fn symbol(&self) -> &str {
@@ -159,6 +202,18 @@ impl MarketRules {
         unit: Unit,
         price: &str,
     ) -> Result<LimitOrder, Reject> {
+        self.checked_limit(venue, side, quantity, unit, price, false)
+    }
+
+    fn checked_limit(
+        &self,
+        venue: &str,
+        side: Side,
+        quantity: &str,
+        unit: Unit,
+        price: &str,
+        exempt_min: bool,
+    ) -> Result<LimitOrder, Reject> {
         if !self.swap
             || !self.linear
             || self.inverse
@@ -170,6 +225,9 @@ impl MarketRules {
             return Err(Reject::InvalidMarket);
         }
         let venue = wire::Venue::parse(venue)?;
+        if self.source.as_ref().is_some_and(|s| s.venue != venue) {
+            return Err(Reject::MarketChanged);
+        }
         let price: Decimal = price.parse()?;
         let requested: Decimal = quantity.parse()?;
         if price.zero() || requested.zero() {
@@ -186,7 +244,19 @@ impl MarketRules {
         let notional = amount.times(&self.contract_size).times(&price);
         self.limits.amount.check(&amount)?;
         self.limits.price.check(&price)?;
-        self.limits.cost.check(&notional)?;
+        if exempt_min {
+            if self
+                .limits
+                .cost
+                .max
+                .as_ref()
+                .is_some_and(|max| &notional > max)
+            {
+                return Err(Reject::OutsideLimits);
+            }
+        } else {
+            self.limits.cost.check(&notional)?;
+        }
         Ok(LimitOrder {
             venue,
             rules: self.clone(),
@@ -222,7 +292,36 @@ impl LimitOrder {
         self.venue.unit()
     }
 
-    fn check_market<T: ExchangeBase>(&self, ex: &T) -> Result<(), Reject> {
+    /// Consume the checked intent. No request is retried. Params are CCXT
+    /// options, never a way to override the protected order fields.
+    pub async fn submit<T: ExchangeBase>(
+        self,
+        ex: &mut T,
+        params: Value,
+    ) -> Result<Value, SubmitError> {
+        self.into_order().submit(ex, params).await
+    }
+    fn into_order(self) -> Order {
+        Order {
+            venue: self.venue,
+            rules: self.rules,
+            side: self.side,
+            amount: self.amount,
+            price: Some(self.price),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Order {
+    venue: wire::Venue,
+    rules: MarketRules,
+    side: Side,
+    amount: Decimal,
+    price: Option<Decimal>,
+}
+impl Order {
+    fn check_market<T: ExchangeBase>(&self, ex: &T, params: &Value) -> Result<(), Reject> {
         // These rules encode tick sizes. Decimal-place counts and significant
         // digits require different validation and must not be interpreted as steps.
         if ex.precisionMode.as_i64() != Some(crate::runtime::TICK_SIZE) {
@@ -232,35 +331,49 @@ impl LimitOrder {
             return Err(Reject::MarketChanged);
         }
         let r = &self.rules;
+        if let Some(source) = &r.source {
+            source.check(ex)?;
+        }
         let market = ExchangeBase::market(ex, &r.symbol).map_err(|_| Reject::MarketChanged)?;
-        let precision = market.raw.at("precision");
-        let limits = market.raw.at("limits");
         if market.symbol != r.symbol
             || market.id.as_deref() != Some(r.id.as_str())
             || !market.swap
             || market.linear != Some(true)
             || market.inverse != Some(false)
             || market.active == Some(false)
-            || !agrees(market.raw.at("contractSize"), Some(r.contract_size()))
-            || !agrees(precision.at("price"), Some(r.price_tick()))
-            || !agrees(precision.at("amount"), Some(r.amount_step()))
-            || !r.limits.amount.matches(limits.at("amount"))
-            || !r.limits.price.matches(limits.at("price"))
-            || !r.limits.cost.matches(limits.at("cost"))
         {
             return Err(Reject::MarketChanged);
         }
-        Ok(())
+        if r.source.is_some() && self.venue == wire::Venue::Binance {
+            let info = market.raw.at("info");
+            let allows = |key: &str, name: &str| {
+                info.at(key)
+                    .as_array()
+                    .is_some_and(|list| list.iter().any(|v| v.as_str() == Some(name)))
+            };
+            let kind = if self.price.is_some() {
+                "LIMIT"
+            } else {
+                "MARKET"
+            };
+            let tif = params.at("timeInForce").as_str();
+            if market.active != Some(true)
+                || !allows("orderTypes", kind)
+                || tif.is_some_and(|t| !allows("timeInForce", if t == "PO" { "GTX" } else { t }))
+            {
+                return Err(Reject::Unsupported);
+            }
+        }
+        r.check_raw(&market.raw)
     }
 
-    /// Consume the checked intent. No request is retried. Params are CCXT
-    /// options, never a way to override the protected order fields.
-    pub async fn submit<T: ExchangeBase>(
+    async fn submit<T: ExchangeBase>(
         self,
         ex: &mut T,
         params: Value,
     ) -> Result<Value, SubmitError> {
-        self.check_market(ex).map_err(SubmitError::NotSent)?;
+        self.check_market(ex, &params)
+            .map_err(SubmitError::NotSent)?;
         let Some(fields) = params.as_map() else {
             return Err(SubmitError::NotSent(Reject::InvalidParams));
         };
@@ -284,21 +397,28 @@ impl LimitOrder {
             return Err(SubmitError::NotSent(Reject::InvalidParams));
         }
         let amount = self.amount.projection().map_err(SubmitError::NotSent)?;
-        let price = self.price.projection().map_err(SubmitError::NotSent)?;
+        let price = self
+            .price
+            .as_ref()
+            .map(Decimal::projection)
+            .transpose()
+            .map_err(SubmitError::NotSent)?;
+        let instructions = wire::Instructions::new(&self, &params).map_err(SubmitError::NotSent)?;
         let args = [
             Value::from(self.rules.symbol.clone()),
-            Value::from("limit"),
+            Value::from(if price.is_some() { "limit" } else { "market" }),
             Value::from(if self.side == Side::Buy {
                 "buy"
             } else {
                 "sell"
             }),
             Value::Float(amount),
-            Value::Float(price),
+            price.map_or(Value::Null, Value::Float),
             params,
         ];
         let attempt = Attempt {
             order: self,
+            instructions,
             stage: Cell::new(Stage::Preparing),
         };
         ACTIVE
@@ -330,7 +450,8 @@ enum Stage {
     Rejected(Reject),
 }
 struct Attempt {
-    order: LimitOrder,
+    order: Order,
+    instructions: wire::Instructions,
     stage: Cell<Stage>,
 }
 
@@ -349,7 +470,7 @@ pub(crate) fn render(symbol: Option<&str>, field: Field, value: &Value) -> Optio
     ACTIVE
         .try_with(|a| {
             let expected = match field {
-                Field::Price => &a.order.price,
+                Field::Price => a.order.price.as_ref()?,
                 Field::Amount => &a.order.amount,
             };
             if symbol != Some(a.order.rules.symbol.as_str())
@@ -400,7 +521,7 @@ pub(super) fn before_sign(method: &str, params: &Value) -> crate::Result<()> {
         if method != "POST" {
             return Err(Reject::UnexpectedRequest);
         }
-        a.order.check_params(params)?;
+        a.check_params(params)?;
         Ok(Stage::Checked)
     })
 }
@@ -417,7 +538,7 @@ pub(super) fn before_transport(method: &str, url: &str, body: Option<&str>) -> c
         if !matches!(a.stage.get(), Stage::Checked) || method != "POST" {
             return Err(Reject::UnexpectedRequest);
         }
-        a.order.check_wire(url, body)?;
+        a.check_wire(url, body)?;
         Ok(Stage::Dispatched)
     })
 }
