@@ -1687,7 +1687,7 @@ pub trait ExchangeRuntime: crate::exchange_generated::ExchangeBase {
         if std::env::var("CCXT_WS_DEBUG").is_ok() {
             eprintln!("[wswait] {:?}", hashes);
         }
-        client.note_futures(&hashes);
+        let snapshots = client.prepare_watch(&hashes);
         // Subscribe once per hash. Send the message if any subscribe hash was
         // newly added, or if none were provided (mirrors TS's
         // `subscribeHashes === undefined || missingSubscriptions.length`).
@@ -1712,6 +1712,14 @@ pub trait ExchangeRuntime: crate::exchange_generated::ExchangeBase {
         // subscriptions come and go.
         if let Value::Dict(m) = &mut self.clients {
             Arc::make_mut(m).insert(url.clone(), crate::pro::ws_client::client_value(&url));
+        }
+        // Run the bootstrap after connecting (deltas queue on the socket)
+        // but before waiting for frames. A quiet socket has no frame to wake us.
+        for (hash, args) in snapshots {
+            self.dispatch_to_derived("load_positions_snapshot", &args).await;
+            if !client.finish_position_snapshot(hash) {
+                panic!("[NetworkError] position snapshot did not resolve on the original socket");
+            }
         }
         // If an ancestor ws_run on this task is already driving `url`, don't
         // start a nested loop — the subscribe frame was sent above; report the

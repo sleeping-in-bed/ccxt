@@ -114,3 +114,6 @@ ccxt-base = { path = "../ccxt-base", version = "4.5.98", features = ["engine"] }
 # Everything else is reached through `ccxt_base::*` re-exports.
 futures = "0.3"
 indexmap = { version = "2", features = ["serde"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt", "time"] }

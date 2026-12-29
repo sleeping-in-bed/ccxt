@@ -1244,6 +1244,11 @@ function printMethodCall(ctx: RustMethodContext, expr: Extract<IRExpr, { kind: '
         }
         if (m === 'future') {
             const h = args[0] ? toIntoValueArg(args[0]) : 'Value::Null';
+            // Binance schedules the REST snapshot on this socket's drive loop.
+            // Waiting on a bare Flight here never runs the queued producer.
+            if (awaited && ctx.isWs && ctx.parentExchangeId === 'binance' && ctx.method.name === 'watchPositions' && args[0]) {
+                return typed(`{ let __hash = ${coerce(args[0], 'String')}; self.watch(${handle}.url().as_deref(), Some(__hash.as_str()), Value::Null, __hash.strip_suffix(":fetchPositionsSnapshot"), Value::Null).await }`, 'Value');
+            }
             return typed(`${handle}.future(${h})`, 'Flight');
         }
         if (m === 'reusableFuture') {
@@ -2053,6 +2058,18 @@ function printThisMethodCall(ctx: RustMethodContext, expr: Extract<IRExpr, { kin
     if (safeRes) return safeRes;
 
     const args = expr.args.map((a, idx) => printCallArg(a, idx));
+
+    if (ctx.isWs && ctx.parentExchangeId === 'binance') {
+        if (m === 'spawn' && ctx.method.name === 'setPositionsCache'
+            && expr.args[0]?.kind === 'propGet' && expr.args[0].prop === 'loadPositionsSnapshot') {
+            // Keep the task with the socket, not with the current Tokio worker.
+            const values = args.slice(3).map(a => coerce(a, 'Value')).join(', ');
+            return typed(`${args[1].code}.queue_position_snapshot(${coerce(args[2], 'String')}, vec![${values}])`, 'Void');
+        }
+        if (m === 'inArray' && ctx.method.name === 'loadPositionsSnapshot' && args[0].ty === 'ClientHandle') {
+            return typed(`${args[0].code}.is_current_in(&${args[1].code})`, 'bool');
+        }
+    }
 
     if (ctx.base) {
         if (m === 'handleBookDelta') return typed(`self.handle_book_delta(&mut ${coerce(args[0], 'OptBook')}, ${coerce(args[1], 'Value')})`, 'Void');

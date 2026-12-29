@@ -33,10 +33,12 @@ use crate::value::{Dict, List};
 use crate::pro::cache::OhlcvTick;
 
 /// Handle to one per-connection state. The state itself lives on the client
-/// store's owner thread; a handle carries only the key (`url`) and the wakeup
-/// channel its waiters await.
+/// store's owner thread; a handle carries the URL, connection generation and
+/// the wakeup channel its waiters await.
 pub struct ClientState {
     pub url: String,
+    // Unlike the URL, this changes on a reconnect with the same listen key.
+    generation: i64,
     /// Bumped by the owner on every observable state change.
     gen_rx: watch::Receiver<u64>,
 }
@@ -79,6 +81,9 @@ struct ClientCore {
     /// settled value, not consume it) and because settling one must also clear
     /// its `futures` entry so the NEXT cycle can elect a fresh leader.
     flights: HashMap<String, FlightSlot>,
+    // Keep bootstrap work on its socket across task migration, cancellation
+    // and failed REST calls. Only resolving the flight retires the work.
+    position_snapshots: HashMap<String, Vec<Value>>,
     connected: bool,
     closed: bool,
     last_pong_ms: i64,
@@ -135,6 +140,7 @@ struct FlightSlot {
 /// construction: the owner runs one job at a time.
 #[derive(Default)]
 struct WsClientStore {
+    generation: i64,
     clients: HashMap<String, ClientCore>,
 }
 
@@ -425,15 +431,45 @@ impl ClientState {
         })
     }
 
-    /// Register interest in `hashes` (TS `client.future`). Returns true if the
-    /// subscribe frame still needs sending for `subscribe_hash`.
+    /// Register interest in `hashes` (TS `client.future`).
     pub fn note_futures(&self, hashes: &[String]) {
         let hs = hashes.to_vec();
+        self.with(move |c| c.futures.extend(hs));
+    }
+
+    pub(crate) fn prepare_watch(&self, hashes: &[String]) -> HashMap<String, Vec<Value>> {
+        let hs = hashes.to_vec();
+        let generation = self.generation;
         self.with(move |c| {
-            for h in hs {
-                c.futures.insert(h);
+            // The socket can be replaced between spawn and watch. No WS
+            // frame can resolve a REST-only snapshot hash. Do not register a
+            // phantom future that would also suppress the next bootstrap.
+            if let [hash] = hs.as_slice() {
+                if hash.ends_with(":fetchPositionsSnapshot")
+                    && (c.closed || c.handle.generation != generation || !c.position_snapshots.contains_key(hash))
+                {
+                    return None;
+                }
             }
-        });
+            c.futures.extend(hs);
+            Some(c.position_snapshots.clone())
+        }).expect("[NetworkError] socket changed before watch bootstrap")
+    }
+
+    /// Only the socket which queued the snapshot can retire it. TS resolves
+    /// the future directly, retaining its entry as the reconnect marker.
+    pub(crate) fn finish_position_snapshot(&self, hash: String) -> bool {
+        let generation = self.generation;
+        self.with(move |c| {
+            if c.closed || c.handle.generation != generation
+                || !matches!(c.flights.get(&hash), Some(FlightSlot { open: false, settled: Some(Ok(_)) }))
+            {
+                return false;
+            }
+            c.position_snapshots.remove(&hash);
+            c.futures.insert(hash);
+            true
+        })
     }
 
     /// Open a single-flight for `hash`, or join one already in progress. `true`
@@ -1004,7 +1040,8 @@ fn ensure_slot(url: &str) -> Arc<ClientState> {
         }
         let (out_tx, out_rx) = mpsc::unbounded_channel::<Message>();
         let (gen_tx, gen_rx) = watch::channel(0u64);
-        let handle = Arc::new(ClientState { url: u.clone(), gen_rx });
+        s.generation += 1;
+        let handle = Arc::new(ClientState { url: u.clone(), generation: s.generation, gen_rx });
         s.clients.insert(u.clone(), ClientCore {
             handle: handle.clone(),
             outgoing: out_tx,
@@ -1019,6 +1056,7 @@ fn ensure_slot(url: &str) -> Arc<ClientState> {
             subscriptions: HashMap::new(),
             futures: HashSet::new(),
             flights: HashMap::new(),
+            position_snapshots: HashMap::new(),
             connected: false,
             closed: false,
             last_pong_ms: now_ms(),
@@ -1068,6 +1106,7 @@ pub fn mock_setup(url: &str) {
         core.subscriptions.clear();
         core.futures.clear();
         core.flights.clear();
+        core.position_snapshots.clear();
         core.mock = true;
         core.connected = true;
         core.mock_sent.clear();
@@ -1115,6 +1154,7 @@ pub fn client_value(url: &str) -> Value {
     let c = ensure_slot(url);
     let mut m = indexmap::IndexMap::new();
     m.insert("url".to_string(), Value::Str(url.to_string().into()));
+    m.insert("__ws_generation".to_string(), Value::Int(c.generation));
     m.insert("subscriptions".to_string(), c.subscriptions_value());
     m.insert("futures".to_string(), c.futures_value());
     Value::Map(m)
@@ -1161,6 +1201,29 @@ impl ClientHandle {
 
     pub fn url(&self) -> Option<String> {
         match &self.url { Value::Str(s) => Some(s.to_string()), _ => None }
+    }
+
+    /// TS compares the client objects by identity, not their changing maps.
+    pub fn is_current_in(&self, clients: &List) -> bool {
+        let Some(state) = self.url().and_then(|url| get_client(&url)) else { return false };
+        let id = Value::Int(state.generation);
+        self.value.at("__ws_generation") == &id
+            && clients.iter().any(|c| c.at("__ws_generation") == &id)
+    }
+
+    pub fn queue_position_snapshot(&self, hash: String, args: Vec<Value>) {
+        let url = self.url().expect("position snapshot client URL");
+        let mut call = vec![self.as_value(), Value::from(hash.clone())];
+        call.extend(args);
+        let queued = client_op(move |s| {
+            let Some(c) = s.clients.get_mut(&url) else { return false };
+            if c.closed || call[0].at("__ws_generation") != &Value::Int(c.handle.generation) {
+                return false;
+            }
+            c.position_snapshots.insert(hash, call);
+            true
+        });
+        if !queued { panic!("[NetworkError] socket closed before position snapshot"); }
     }
 
     /// The `Value` handle the untyped generated handlers take.
