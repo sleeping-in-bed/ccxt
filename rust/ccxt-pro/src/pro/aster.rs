@@ -1534,7 +1534,8 @@ impl Aster {
         let mut since: Option<i64> = since;
         let mut limit: Option<i64> = limit;
         let mut params: crate::value::Dict = if let Value::Dict(__d) = params.into().into_value() { __d } else { crate::value::Dict::default() };
-        Ok(crate::types::FromRaw::from_raw(crate::runtime::call_typed(async move {
+        let scope = self.internals.position_sockets.scope();
+        Ok(crate::types::FromRaw::from_raw(crate::runtime::call_typed(scope.run(async move {
             if (self.markets.clone()).is_none() {
                 let _ = crate::types::IntoRaw::into_raw(self.load_markets(false, crate::Params::none()).await);
             }
@@ -1564,35 +1565,39 @@ impl Aster {
             let awaitPositionsSnapshot: Option<bool> = (self.handle_option(Value::from("watchPositions"), Value::from("awaitPositionsSnapshot"), &[Value::from(true)])).as_bool();
             let mut cache: Option<crate::pro::cache::Cache> = self.positions.clone();
             if ((((((fetchPositionsSnapshot) == Some(true))) && (((awaitPositionsSnapshot) == Some(true))))) && ((cache.clone()).is_none())) {
-                let mut snapshot: crate::pro::ws_client::Flight = (client.clone()).future("fetchPositionsSnapshot");
-                return Value::Arr(self.filter_by_symbols_since_limit(Value::from(&(snapshot.clone())), &(symbolsNormalized.clone()), since, limit, &[Value::from(true)]));
+                let mut snapshot: Value = { let __hash = ("fetchPositionsSnapshot").to_string(); self.watch((client.clone()).url().as_deref(), Some(__hash.as_str()), Value::Null, __hash.strip_suffix(":fetchPositionsSnapshot"), Value::Null).await };
+                return Value::Arr(self.filter_by_symbols_since_limit(&(snapshot.clone()), &(symbolsNormalized.clone()), since, limit, &[Value::from(true)]));
             }
             let mut newPositions: Value = { let __ba0 = Some(url.clone()); self.watch_multiple(__ba0.as_deref(), &(messageHashes.clone()), Value::Null, &(std::sync::Arc::new(vec![Value::from(type_var.clone())])), Value::Null).await };
             if { let __v = &(self.newUpdates.clone()); !matches!(__v, Value::Null | Value::Bool(false) | Value::Int(0)) && __v.as_str() != Some("") && !matches!(__v, Value::Float(__f) if *__f == 0.0 || __f.is_nan()) } {
                 return newPositions.clone();
             }
             return Value::Arr(self.filter_by_symbols_since_limit(&(cache.clone()), &(symbolsNormalized.clone()), since, limit, &[Value::from(true)]));
-        }).await?))
+        })).await?))
     }
 
     pub fn set_positions_cache(&mut self, mut client: crate::pro::ws_client::ClientHandle) {
-        if (self.positions.clone()).is_some() {
-            return;
-        }
         let fetchPositionsSnapshot: Option<bool> = (self.handle_option(Value::from("watchPositions"), Value::from("fetchPositionsSnapshot"), &[Value::from(false)])).as_bool();
         if ((fetchPositionsSnapshot) == Some(true)) {
             let mut messageHash: String = ("fetchPositionsSnapshot").to_string();
             if !((client.clone()).has_future(Some((messageHash.clone()).as_str()))) {
+                // A new client has no snapshot marker. Discard positions closed while offline.
+                self.positions = Option::<crate::pro::cache::Cache>::from(Value::Null);
                 let _ = (client.clone()).future(messageHash.clone());
-                let _ = self.spawn(&[Value::from("load_positions_snapshot"), (client.clone()).as_value(), Value::from(messageHash.clone())]);
+                client.clone().queue_position_snapshot(messageHash.clone(), vec![]);
             }
-        } else {
+        } else if (self.positions.clone()).is_none() {
             self.positions = Some(crate::pro::cache::ArrayCacheBySymbolBySide::new(Value::Null));
         }
     }
 
     pub async fn load_positions_snapshot(&mut self, mut client: crate::pro::ws_client::ClientHandle, mut messageHash: String) {
         let mut positions: crate::value::List = <crate::value::List as crate::value::EndpointBody>::from_body({  self.parent.call_dynamic("fetch_positions", &[]).await }).unwrap_or_default();
+        // A late REST response must not replace the next connection's cache.
+        let mut clients: crate::value::List = { let __t = self.clients.clone(); if let Value::Dict(__d) = &__t { let mut __vs: Vec<Value> = Vec::with_capacity(__d.len()); for __v in __d.values() { __vs.push(__v.clone()); } std::sync::Arc::new(__vs) } else if let Value::Arr(__a) = __t { __a } else { crate::value::List::default() } };
+        if !(client.clone().is_current_in(&clients.clone())) {
+            return;
+        }
         self.positions = Some(crate::pro::cache::ArrayCacheBySymbolBySide::new(Value::Null));
         let mut cache: Option<crate::pro::cache::Cache> = self.positions.clone();
         {

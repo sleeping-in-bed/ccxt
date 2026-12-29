@@ -6032,6 +6032,7 @@ pub trait ExchangeBase:
 
     fn price_to_precision(&self, symbol: Option<&str>, price: impl crate::value::ScalarArg) -> Option<String> {
         let price = match crate::value::ScalarArg::scalar(&price) { crate::value::ScalarRef::Null => Value::Null, crate::value::ScalarRef::Num(n) => n, crate::value::ScalarRef::Str(s) => Value::from(s), crate::value::ScalarRef::Other(v) => v.clone() };
+        if let Some(text) = crate::exchange::exact::render(symbol, crate::exchange::exact::Field::Price, &price) { return Some(text); }
         if matches!(&(price.clone()), Value::Null) {
             return (Value::Null).as_text().map(std::borrow::Cow::into_owned);
         }
@@ -6051,6 +6052,7 @@ pub trait ExchangeBase:
 
     fn amount_to_precision(&self, symbol: Option<&str>, amount: impl crate::value::ScalarArg) -> Option<String> {
         let amount = match crate::value::ScalarArg::scalar(&amount) { crate::value::ScalarRef::Null => Value::Null, crate::value::ScalarRef::Num(n) => n, crate::value::ScalarRef::Str(s) => Value::from(s), crate::value::ScalarRef::Other(v) => v.clone() };
+        if let Some(text) = crate::exchange::exact::render(symbol, crate::exchange::exact::Field::Amount, &amount) { return Some(text); }
         if matches!(&(amount.clone()), Value::Null) {
             return (Value::Null).as_text().map(std::borrow::Cow::into_owned);
         }

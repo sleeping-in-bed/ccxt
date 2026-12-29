@@ -247,6 +247,7 @@ impl crate::exchange_generated::ExchangeBase for Hyperliquid {
                 "parse_trade" => Value::from(self.parse_trade((if let Value::Dict(__d) = args.get(0).unwrap_or(&crate::Value::Null) { std::sync::Arc::clone(__d) } else { crate::value::Dict::default() }), (if matches!(args.get(1).unwrap_or(&crate::Value::Null), Value::Null) { None } else { Some(crate::types::Market::from_value(args.get(1).cloned().unwrap_or(crate::Value::Null))) }))),
                 "parse_liquidation" => Value::from(self.parse_liquidation(args.get(0).cloned().unwrap_or(crate::Value::Null), (if matches!(args.get(1).unwrap_or(&crate::Value::Null), Value::Null) { None } else { Some(crate::types::Market::from_value(args.get(1).cloned().unwrap_or(crate::Value::Null))) }))),
                 "get_dex_from_symbols" => Value::from(self.get_dex_from_symbols((args.get(0).unwrap_or(&crate::Value::Null)).as_text().as_deref().unwrap_or("").to_string(), (if let Value::Arr(__a) = args.get(1).unwrap_or(&crate::Value::Null) { Some(std::sync::Arc::clone(__a)) } else { None }))),
+                "parse_clearinghouse_positions" => Value::Arr(self.parse_clearinghouse_positions((if let Value::Dict(__d) = args.get(0).unwrap_or(&crate::Value::Null) { std::sync::Arc::clone(__d) } else { crate::value::Dict::default() }))),
                 "parse_position" => Value::from(self.parse_position((if let Value::Dict(__d) = args.get(0).unwrap_or(&crate::Value::Null) { std::sync::Arc::clone(__d) } else { crate::value::Dict::default() }), (if matches!(args.get(1).unwrap_or(&crate::Value::Null), Value::Null) { None } else { Some(crate::types::Market::from_value(args.get(1).cloned().unwrap_or(crate::Value::Null))) }))),
                 "parse_market_leverage_tiers" => Value::Arr(self.parse_market_leverage_tiers((if let Value::Dict(__d) = args.get(0).unwrap_or(&crate::Value::Null) { std::sync::Arc::clone(__d) } else { crate::value::Dict::default() }), (if matches!(args.get(1).unwrap_or(&crate::Value::Null), Value::Null) { None } else { Some(crate::types::Market::from_value(args.get(1).cloned().unwrap_or(crate::Value::Null))) }))),
                 "parse_leverage" => Value::from(self.parse_leverage((if let Value::Dict(__d) = args.get(0).unwrap_or(&crate::Value::Null) { std::sync::Arc::clone(__d) } else { crate::value::Dict::default() }), (if matches!(args.get(1).unwrap_or(&crate::Value::Null), Value::Null) { None } else { Some(crate::types::Market::from_value(args.get(1).cloned().unwrap_or(crate::Value::Null))) }))),
@@ -3541,20 +3542,32 @@ impl Hyperliquid {
             //         "withdrawable": "100.0"
             //     }
             //
-            let mut data: crate::value::List = self.safe_list_k_t(&(response.clone()), "assetPositions");
-            let mut result: crate::value::List = crate::value::List::default();
-            {
-                let mut i: i64 = 0i64;
-                let __end_3: i64 = ((data.clone()).len() as i64);
-                let __step_4: i64 = 1i64;
-                let mut __first_5 = true;
-                while { if !__first_5 { i += __step_4; } __first_5 = false; i < __end_3 } {
-                    let mut parsedPosition: crate::value::Dict = self.parse_position(self.safe_dict_or(&(data.clone()), &(i), Value::Null), None);
-                    std::sync::Arc::make_mut(&mut result).push(Value::from(parsedPosition.clone()));
-                }
-            }
+            let mut result: crate::value::List = self.parse_clearinghouse_positions(<crate::value::Dict as crate::value::EndpointBody>::from_body(response.clone()).unwrap_or_default());
             return self.filter_by_array_positions(Value::Arr(result.clone()), Value::from("symbol"), &[(if let Some(__a) = symbolsNormalized.clone() { Value::Arr(__a) } else { Value::Null })]);
         }).await?))
+    }
+
+    pub fn parse_clearinghouse_positions(&self, mut state: crate::value::Dict) -> crate::value::List {
+        // The exchange stamps the entire account snapshot, not each asset.
+        // Leave opening time and the original position payload untouched.
+        let time: Option<i64> = self.safe_integer_k(&(state.clone()), "time", &[]).as_i64();
+        let validTime: bool = ((((((time).is_some())) && ((matches!((time, Some(0i64)), (Some(__a), Some(__b)) if __a > __b))))) && ((((self.number_to_string(&(time))) == (self.safe_string_k_opt(&(state.clone()), "time", &[]))))));
+        let mut data: crate::value::List = self.safe_list_k_t(&(state.clone()), "assetPositions");
+        let mut result: crate::value::List = crate::value::List::default();
+        {
+            let mut i: i64 = 0i64;
+            let __end_1: i64 = ((data.clone()).len() as i64);
+            let __step_2: i64 = 1i64;
+            let mut __first_3 = true;
+            while { if !__first_3 { i += __step_2; } __first_3 = false; i < __end_1 } {
+                let mut parsedPosition: crate::value::Dict = self.parse_position(<crate::value::Dict as crate::value::EndpointBody>::from_body({ let __i = i; if __i >= 0 { (data.clone()).get(__i as usize).cloned().unwrap_or(Value::Null) } else { Value::Null } }).unwrap_or_default(), None);
+                if validTime {
+                    { let __key = ("lastUpdateTimestamp").to_string(); let __item = Value::from(time); std::sync::Arc::make_mut(&mut parsedPosition).insert(__key, __item); }
+                }
+                std::sync::Arc::make_mut(&mut result).push(Value::from(parsedPosition.clone()));
+            }
+        }
+        return result.clone();
     }
 
     pub fn parse_position(&self, mut position: crate::value::Dict, mut market: Option<crate::types::Market>) -> crate::value::Dict {

@@ -1518,18 +1518,14 @@ impl Hyperliquid {
         let mut cache: Option<crate::pro::cache::Cache> = self.positions.clone();
         let mut data: crate::value::Dict = self.safe_dict_k_t(&(message.clone()), "data");
         let mut clearinghouseState: crate::value::Dict = self.safe_dict_k_t(&(data.clone()), "clearinghouseState");
-        let mut newPositions: crate::value::List = crate::value::List::default();
-        let mut rawPositions: crate::value::List = self.safe_list_k_t(&(clearinghouseState.clone()), "assetPositions");
+        let mut newPositions: crate::value::List = self.parent.parse_clearinghouse_positions(clearinghouseState.clone());
         {
             let mut i: i64 = 0i64;
-            let __end_1: i64 = ((rawPositions.clone()).len() as i64);
+            let __end_1: i64 = ((newPositions.clone()).len() as i64);
             let __step_2: i64 = 1i64;
             let mut __first_3 = true;
             while { if !__first_3 { i += __step_2; } __first_3 = false; i < __end_1 } {
-                let mut rawPosition: crate::value::Dict = <crate::value::Dict as crate::value::EndpointBody>::from_body({ let __i = i; if __i >= 0 { (rawPositions.clone()).get(__i as usize).cloned().unwrap_or(Value::Null) } else { Value::Null } }).unwrap_or_default();
-                let mut position: crate::value::Dict = self.parent.parse_position(rawPosition.clone(), None);
-                std::sync::Arc::make_mut(&mut newPositions).push(Value::from(position.clone()));
-                { let mut __c = cache.clone(); __c.append(position.clone()); };
+                { let mut __c = cache.clone(); __c.append({ let __i = i; if __i >= 0 { (newPositions.clone()).get(__i as usize).cloned().unwrap_or(Value::Null) } else { Value::Null } }); };
             }
         }
         let mut baseMessageHash: String = ("clearinghouseState::positions").to_string();

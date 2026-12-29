@@ -724,43 +724,58 @@ impl Gate {
             return;
         } else if (((deltaEnd).is_some()) && (matches!((nonce, deltaEnd), (Some(__a), Some(__b)) if __a >= __b))) {
             return;
-        } else if (((((deltaStart).is_some()) && ((nonce).is_some()))) && (matches!((nonce, Some((((deltaStart).unwrap_or(0)) - (1i64)))), (Some(__a), Some(__b)) if __a >= __b))) {
+        } else if (((((((deltaStart).is_some()) && ((deltaEnd).is_some()))) && (matches!((deltaStart, deltaEnd), (Some(__a), Some(__b)) if __a <= __b)))) && (matches!((nonce, Some((((deltaStart).unwrap_or(0)) - (1i64)))), (Some(__a), Some(__b)) if __a >= __b))) {
             self.handle_book_delta(storedOrderBook.clone(), (if let Some(__d) = delta.clone() { Value::Dict(__d) } else { Value::Null }));
         } else {
-            client.remove_subscription(Some((messageHash.clone()).as_str()));
             storedOrderBook.set_book_meta("nonce", Value::Null);
             storedOrderBook.set_book_meta("cache", Value::Arr(crate::value::List::default()));
+            // Muting the checksum error still requires a new snapshot.
             let checksum: Option<bool> = (self.handle_option(Value::from("watchOrderBook"), Value::from("checksum"), &[Value::from(true)])).as_bool();
-            if ((checksum) == Some(true)) {
+            if ((checksum) == Some(false)) {
+                let mut subscription: Option<crate::value::Dict> = self.safe_dict_or_o(&((client.clone()).subscriptions.clone()), &(messageHash.clone()), Value::Null);
+                let limit: Option<i64> = self.safe_integer_k(&(subscription.clone()), "limit", &[]).as_i64();
+                storedOrderBook.cache_push((if let Some(__d) = delta.clone() { Value::Dict(__d) } else { Value::Null }));
+                let _ = self.spawn(&[Value::from("load_order_book"), (client.clone()).as_value(), Value::from(messageHash.clone()), Value::from(symbol.clone()), Value::from(limit), Value::from(crate::value::Dict::default())]);
+            } else {
+                client.remove_subscription(Some((messageHash.clone()).as_str()));
                 let mut error: crate::error::ExchangeError = crate::exchange_errors::checksum_error(format!("{}{}{}", { let __v = self.id.clone(); if let Value::Bool(__b) = &__v { __b.to_string() } else { __v.as_text().as_deref().unwrap_or("").to_string() } }, " ", { let __v = self.orderbook_checksum_message(Value::from(symbol.clone())); if let Value::Bool(__b) = &__v { __b.to_string() } else { __v.as_text().as_deref().unwrap_or("").to_string() } }));
                 { (client.clone()).reject(error.clone(), Some((messageHash.clone()).as_str())); };
             }
+            return;
         }
         { (client.clone()).resolve(storedOrderBook.clone(), Some((messageHash.clone()).as_str())); };
     }
 
-    pub fn get_cache_index(&self, mut orderBook: Option<crate::value::Dict>, mut cache: crate::value::List) -> i64 {
-        let nonce: Option<i64> = self.safe_integer_k(&(orderBook.clone()), "nonce", &[]).as_i64();
-        let mut firstDelta: Option<crate::value::Dict> = self.safe_dict_or_o(&(cache.clone()), &(0i64), Value::Null);
-        let firstDeltaStart: Option<i64> = self.safe_integer_k(&(firstDelta.clone()), "U", &[]).as_i64();
-        if (((((nonce).is_some()) && ((firstDeltaStart).is_some()))) && (matches!((nonce, firstDeltaStart), (Some(__a), Some(__b)) if __a < __b))) {
+    pub fn get_cache_index(&self, mut orderbook: Option<crate::value::Dict>, mut cache: crate::value::List) -> i64 {
+        // A batch is usable when it spans the next update, including the
+        // exact boundary where the snapshot ends just before the first batch.
+        let mut nonce: Option<i64> = self.safe_integer_k(&(orderbook.clone()), "nonce", &[]).as_i64();
+        if (nonce).is_none() {
             return -(1i64);
         }
+        let length: i64 = ((cache.clone()).len() as i64);
+        let mut start: i64 = length;
         {
             let mut i: i64 = 0i64;
-            let __end_1: i64 = ((cache.clone()).len() as i64);
+            let __end_1: i64 = length;
             let __step_2: i64 = 1i64;
             let mut __first_3 = true;
             while { if !__first_3 { i += __step_2; } __first_3 = false; i < __end_1 } {
                 let mut delta: Option<crate::value::Dict> = self.safe_dict_or_o(&(cache.clone()), &(i), Value::Null);
-                let deltaStart: Option<i64> = self.safe_integer_k(&(delta.clone()), "U", &[]).as_i64();
-                let deltaEnd: Option<i64> = self.safe_integer_k(&(delta.clone()), "u", &[]).as_i64();
-                if (((((((((nonce).is_some()) && ((deltaStart).is_some()))) && ((deltaEnd).is_some()))) && (matches!((nonce, Some((((deltaStart).unwrap_or(0)) - (1i64)))), (Some(__a), Some(__b)) if __a >= __b)))) && (matches!((nonce, deltaEnd), (Some(__a), Some(__b)) if __a < __b))) {
-                    return i;
+                let first: Option<i64> = self.safe_integer_k(&(delta.clone()), "U", &[]).as_i64();
+                let last: Option<i64> = self.safe_integer_k(&(delta.clone()), "u", &[]).as_i64();
+                if (((((((first).is_none()) || ((last).is_none()))) || (matches!((first, last), (Some(__a), Some(__b)) if __a > __b)))) || (matches!((first, Some(((nonce).unwrap_or(0) + (1i64)))), (Some(__a), Some(__b)) if __a > __b))) {
+                    return -(1i64);
+                }
+                if matches!((last, nonce), (Some(__a), Some(__b)) if __a > __b) {
+                    if ((start) == (length)) {
+                        start = i;
+                    }
+                    nonce = last;
                 }
             }
         }
-        return ((cache.clone()).len() as i64);
+        return start;
     }
 
     pub fn handle_bid_asks(&self, mut bookSide: crate::pro::order_book::Side, mut bidAsks: crate::value::List) {
@@ -783,10 +798,15 @@ impl Gate {
     }
 
     pub fn handle_book_delta(&mut self, mut orderbook: Option<crate::pro::order_book::Book>, mut delta: Value) {
+        let nonce: Option<i64> = self.safe_integer_k(Value::from(orderbook.clone()), "nonce", &[]).as_i64();
+        let last: Option<i64> = self.safe_integer_k(&(delta.clone()), "u", &[]).as_i64();
+        if (((((last).is_some()) && ((nonce).is_some()))) && (matches!((last, nonce), (Some(__a), Some(__b)) if __a <= __b))) {
+            return;
+        }
         let timestamp: Option<i64> = self.safe_integer_k(&(delta.clone()), "t", &[]).as_i64();
         orderbook.set_book_meta("timestamp", Value::from(timestamp));
         orderbook.set_book_meta("datetime", self.iso8601(&(timestamp)));
-        orderbook.set_book_meta("nonce", Value::from(self.safe_integer_k(&(delta.clone()), "u", &[]).as_i64()));
+        orderbook.set_book_meta("nonce", Value::from(last));
         let mut bids: crate::value::List = self.safe_list_k_t(&(delta.clone()), "b");
         let mut asks: crate::value::List = self.safe_list_k_t(&(delta.clone()), "a");
         let mut sides: Option<crate::pro::order_book::Book> = orderbook.clone();
@@ -1563,7 +1583,8 @@ impl Gate {
         let mut since: Option<i64> = since;
         let mut limit: Option<i64> = limit;
         let mut params: crate::value::Dict = if let Value::Dict(__d) = params.into().into_value() { __d } else { crate::value::Dict::default() };
-        Ok(crate::types::FromRaw::from_raw(crate::runtime::call_typed(async move {
+        let scope = self.internals.position_sockets.scope();
+        Ok(crate::types::FromRaw::from_raw(crate::runtime::call_typed(scope.run(async move {
             if (self.markets.clone()).is_none() {
                 let _ = crate::types::IntoRaw::into_raw(self.load_markets(false, crate::Params::none()).await);
             }
@@ -1604,7 +1625,8 @@ impl Gate {
             let fetchPositionsSnapshot: Option<bool> = (self.handle_option(Value::from("watchPositions"), Value::from("fetchPositionsSnapshot"), &[Value::from(true)])).as_bool();
             let awaitPositionsSnapshot: Option<bool> = (self.handle_option(Value::from("watchPositions"), Value::from("awaitPositionsSnapshot"), &[Value::from(true)])).as_bool();
             if ((((((fetchPositionsSnapshot) == Some(true))) && (((awaitPositionsSnapshot) == Some(true))))) && (!(self.positionsByType.has(&(type_var.clone()))))) {
-                return Value::from(&((client.clone()).future(format!("{}{}", (type_var.clone()).as_deref().unwrap_or(""), ":fetchPositionsSnapshot"))));
+                let mut snapshot: Value = { let __hash = format!("{}{}", (type_var.clone()).as_deref().unwrap_or(""), ":fetchPositionsSnapshot"); self.watch((client.clone()).url().as_deref(), Some(__hash.as_str()), Value::Null, __hash.strip_suffix(":fetchPositionsSnapshot"), Value::Null).await };
+                return Value::Arr(self.filter_by_symbols_since_limit(&(snapshot.clone()), &(symbolsNormalized.clone()), since, limit, &[Value::from(true)]));
             }
             let mut positions: Value = self.subscribe_private(url.clone(), messageHash.clone(), Some(payload.clone()), channel.clone(), (query.clone()).unwrap_or_default(), Some(true)).await;
             if { let __v = &(self.newUpdates.clone()); !matches!(__v, Value::Null | Value::Bool(false) | Value::Int(0)) && __v.as_str() != Some("") && !matches!(__v, Value::Float(__f) if *__f == 0.0 || __f.is_nan()) } {
@@ -1612,27 +1634,31 @@ impl Gate {
             }
             let mut cache: Option<crate::pro::cache::Cache> = (if self.positionsByType.has(&(type_var.clone())) { self.positionsByType.lookup(&(type_var.clone())) } else { None });
             return Value::Arr(self.filter_by_symbols_since_limit(&(cache.clone()), &(symbolsNormalized.clone()), since, limit, &[Value::from(true)]));
-        }).await?))
+        })).await?))
     }
 
     pub fn set_positions_cache(&mut self, mut client: crate::pro::ws_client::ClientHandle, mut type_var: String, mut symbols: Option<crate::value::List>) {
-        if self.positionsByType.has(&(type_var.clone())) {
-            return;
-        }
         let fetchPositionsSnapshot: Option<bool> = (self.handle_option(Value::from("watchPositions"), Value::from("fetchPositionsSnapshot"), &[Value::from(false)])).as_bool();
         if ((fetchPositionsSnapshot) == Some(true)) {
             let mut messageHash: String = format!("{}{}", type_var.clone(), ":fetchPositionsSnapshot");
             if !((client.clone()).has_future(Some((messageHash.clone()).as_str()))) {
+                // A new client has no snapshot marker. Discard positions closed while offline.
+                crate::pro::cache::CacheStore::forget(&mut self.positionsByType, &(type_var.clone()));
                 let _ = (client.clone()).future(messageHash.clone());
-                let _ = self.spawn(&[Value::from("load_positions_snapshot"), (client.clone()).as_value(), Value::from(messageHash.clone()), Value::from(type_var.clone())]);
+                client.clone().queue_position_snapshot(messageHash.clone(), vec![Value::from(type_var.clone())]);
             }
-        } else {
+        } else if !(self.positionsByType.has(&(type_var.clone()))) {
             { let __key = &(type_var.clone()); let __cache = crate::pro::cache::ArrayCacheBySymbolBySide::new(Value::Null); crate::pro::cache::CacheStore::put(&mut self.positionsByType, __key, __cache); }
         }
     }
 
     pub async fn load_positions_snapshot(&mut self, mut client: crate::pro::ws_client::ClientHandle, mut messageHash: String, mut type_var: String) {
         let mut positions: crate::value::List = <crate::value::List as crate::value::EndpointBody>::from_body({ let __pa0 = Value::Null; let __pa1 = Value::from({ let mut __m = indexmap::IndexMap::new(); __m.insert("type".to_string(), Value::from(type_var.clone())); std::sync::Arc::new(__m) }); self.parent.call_dynamic("fetch_positions", &[__pa0, __pa1]).await }).unwrap_or_default();
+        // A late REST response must not replace the next connection's cache.
+        let mut clients: crate::value::List = { let __t = self.clients.clone(); if let Value::Dict(__d) = &__t { let mut __vs: Vec<Value> = Vec::with_capacity(__d.len()); for __v in __d.values() { __vs.push(__v.clone()); } std::sync::Arc::new(__vs) } else if let Value::Arr(__a) = __t { __a } else { crate::value::List::default() } };
+        if !(client.clone().is_current_in(&clients.clone())) {
+            return;
+        }
         let mut cache: Option<crate::pro::cache::Cache> = Some(crate::pro::cache::ArrayCacheBySymbolBySide::new(Value::Null));
         { let __key = &(type_var.clone()); let __cache = cache.clone(); crate::pro::cache::CacheStore::put(&mut self.positionsByType, __key, __cache); }
         {

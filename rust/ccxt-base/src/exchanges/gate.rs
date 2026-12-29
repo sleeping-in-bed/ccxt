@@ -1746,13 +1746,18 @@ impl Gate {
             //         "update": 1634350208.724
             //     }
             //
-            let current: Option<i64> = self.safe_integer_k(&(response.clone()), "current", &[]).as_i64();
-            if (current).is_none() {
-                panic!("{}", crate::exchange_errors::exchange_error(format!("{}{}", { let __v = self.id.clone(); if let Value::Bool(__b) = &__v { __b.to_string() } else { __v.as_text().as_deref().unwrap_or("").to_string() } }, " method() missing timestamp")));
+            let mut timestamp: Option<i64> = None;
+            if (market.clone()).spot {
+                timestamp = self.safe_integer_k(&(response.clone()), "current", &[]).as_i64();
+            } else {
+                // Contract snapshots include microseconds and rounded fractional seconds.
+                timestamp = self.safe_integer_product_k(&(response.clone()), "current_us", Value::from(0.001f64), &[]).as_i64();
+                if (timestamp).is_none() {
+                    timestamp = self.safe_timestamp_k(&(response.clone()), "current", &[]).as_i64();
+                }
             }
-            let mut timestamp: Option<i64> = current;
-            if !((market.clone()).spot) {
-                timestamp = Some((((current).unwrap_or(0)) * (1000i64)));
+            if (timestamp).is_none() {
+                panic!("{}", crate::exchange_errors::exchange_error(format!("{}{}", { let __v = self.id.clone(); if let Value::Bool(__b) = &__v { __b.to_string() } else { __v.as_text().as_deref().unwrap_or("").to_string() } }, " method() missing timestamp")));
             }
             let mut priceKey: Value = (if (market.clone()).spot { Value::from(0i64) } else { Value::from("p") });
             let mut amountKey: Value = (if (market.clone()).spot { Value::from(1i64) } else { Value::from("s") });
