@@ -8,6 +8,52 @@ use std::{
     sync::Arc,
 };
 
+// Cargo unifies serde_json features across the application. With
+// arbitrary_precision, deserialize_any delivers fractions and wide integers
+// through a synthetic, single-field map. Only its value is an owned string:
+// from_str delivers actual JSON string literals as borrowed or transient str.
+const NUMBER_TOKEN: &str = "$serde_json::private::Number";
+
+struct NumberToken(Value);
+impl<'de> serde::Deserialize<'de> for NumberToken {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct NumberVisitor;
+        impl<'de> Visitor<'de> for NumberVisitor {
+            type Value = NumberToken;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a JSON number token")
+            }
+            fn visit_string<E: serde::de::Error>(self, text: String) -> Result<NumberToken, E> {
+                if text
+                    .trim_start_matches('-')
+                    .bytes()
+                    .all(|b| b.is_ascii_digit())
+                {
+                    let value = text
+                        .parse::<i64>()
+                        .map(Value::Int)
+                        .unwrap_or_else(|_| Value::from(text));
+                    return Ok(NumberToken(value));
+                }
+                text.parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite())
+                    .map(|v| NumberToken(Value::Float(v)))
+                    .ok_or_else(|| E::custom("non-finite JSON number"))
+            }
+        }
+        d.deserialize_any(NumberVisitor)
+    }
+}
+
+fn number_token<'de, M: MapAccess<'de>>(mut map: M) -> Result<Value, M::Error> {
+    let value = map.next_value::<NumberToken>()?;
+    if map.next_key::<serde::de::IgnoredAny>()?.is_some() {
+        return Err(serde::de::Error::custom("unexpected JSON number fields"));
+    }
+    Ok(value.0)
+}
+
 pub(crate) fn decode(text: &str) -> serde_json::Result<Value> {
     let mut parser = serde_json::Deserializer::from_str(text);
     let mut decoder = Decoder {
@@ -118,6 +164,9 @@ impl<'de> Visitor<'de> for &mut Decoder<'de> {
                         out[i] = self.field(key, &mut map)?;
                     }
                     Some(Some(other)) => {
+                        if i == 0 && other == NUMBER_TOKEN {
+                            return number_token(map);
+                        }
                         // Keep the decoded prefix, including duplicate-key semantics.
                         out.truncate(i);
                         if i < layout.len() / 2 {
@@ -137,6 +186,9 @@ impl<'de> Visitor<'de> for &mut Decoder<'de> {
                 }
             }
             if let Some(extra) = map.next_key::<String>()? {
+                if out.is_empty() && extra == NUMBER_TOKEN {
+                    return number_token(map);
+                }
                 let v = self.field(&extra, &mut map)?;
                 out.insert(extra, v);
             } else {
@@ -226,6 +278,9 @@ impl<'de> Decoder<'de> {
         mut out: indexmap::IndexMap<String, Value>,
     ) -> Result<Value, M::Error> {
         while let Some(key) = map.next_key::<String>()? {
+            if out.is_empty() && key == NUMBER_TOKEN {
+                return number_token(map);
+            }
             let v = self.field(&key, &mut map)?;
             out.insert(key, v);
         }
@@ -289,6 +344,19 @@ impl<'de> Decoder<'de> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fractions_survive_layout_changes_without_coercing_quoted_numbers() {
+        // Run with both the default and serde_json/arbitrary_precision features.
+        let rows = decode(r#"[{"v":1.25},-2.5,{},2.5e-5,{"v":0.125},"1.25"]"#).unwrap();
+        let values = serde_json::Value::from(&rows);
+        assert_eq!(
+            values,
+            serde_json::json!([{"v":1.25},-2.5,{},2.5e-5,{"v":0.125},"1.25"])
+        );
+        assert!(decode(r#"{"$serde_json::private::Number":"1.25"}"#).is_err());
+        assert!(decode("1e99999").is_err());
+    }
+
     #[test]
     fn matches_json_conversion() {
         let input = r#"{"z":[null,true,-12,1.25,18446744073709551615,"a\nb"],"a":1,"a":2}"#;
