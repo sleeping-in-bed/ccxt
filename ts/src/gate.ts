@@ -2973,13 +2973,18 @@ export default class gate extends Exchange {
         //         "update": 1634350208.724
         //     }
         //
-        const current = this.safeInteger (response, 'current');
-        if (current === undefined) {
-            throw new ExchangeError (this.id + ' method() missing timestamp');
+        let timestamp: Int = undefined;
+        if (market['spot']) {
+            timestamp = this.safeInteger (response, 'current');
+        } else {
+            // Contract snapshots include microseconds and rounded fractional seconds.
+            timestamp = this.safeIntegerProduct (response, 'current_us', 0.001);
+            if (timestamp === undefined) {
+                timestamp = this.safeTimestamp (response, 'current');
+            }
         }
-        let timestamp: Int = current;
-        if (!market['spot']) {
-            timestamp = current * 1000;
+        if (timestamp === undefined) {
+            throw new ExchangeError (this.id + ' method() missing timestamp');
         }
         const priceKey = (market['spot']) ? 0 : 'p';
         const amountKey = (market['spot']) ? 1 : 's';

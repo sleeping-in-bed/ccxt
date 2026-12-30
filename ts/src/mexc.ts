@@ -1716,7 +1716,7 @@ export default class mexc extends Exchange {
         const swapVolume = this.safeString (trade, 'v');
         if (swapVolume !== undefined) {
             //
-            // swap: fetchTrades
+            // swap: fetchTrades, push.deal (i is the transaction id)
             //
             //     {
             //         "p": 31199,
@@ -1727,6 +1727,7 @@ export default class mexc extends Exchange {
             //         "t": 1609831235985
             //     }
             //
+            id = this.safeString (trade, 'i');
             timestamp = this.safeInteger (trade, 't');
             marketResolved = this.safeMarket (undefined, market);
             symbol = this.safeString (marketResolved, 'symbol');
@@ -1793,7 +1794,7 @@ export default class mexc extends Exchange {
             orderId = this.safeString (trade, 'orderId');
             // if swap
             const positionMode = this.safeString (trade, 'positionMode');
-            if (positionMode !== undefined) {
+            if ((positionMode !== undefined) || ('vol' in trade)) {
                 timestamp = this.safeInteger (trade, 'timestamp');
                 amountString = this.safeString (trade, 'vol');
                 side = this.parseContractOrderSide (this.safeString (trade, 'side'));
@@ -1829,7 +1830,8 @@ export default class mexc extends Exchange {
                 }
             }
         }
-        if (id === undefined && this.safeBool (this.options, 'useCcxtTradeId', true)) {
+        // A synthetic public trade id is never evidence of a private contract fill.
+        if ((id === undefined) && !('vol' in trade) && this.safeBool (this.options, 'useCcxtTradeId', true)) {
             id = this.createCcxtTradeId (timestamp, side, amountString, priceString, takerOrMaker);
         }
         return this.safeTrade ({
@@ -5551,7 +5553,7 @@ export default class mexc extends Exchange {
         const contracts = this.safeString (position, 'holdVol');
         const entryPrice = this.safeNumber (position, 'openAvgPrice');
         const initialMargin = this.omitZero (this.safeString (position, 'im'));
-        const unrealizedPnl = this.safeString (position, 'unRealizedPnl');
+        const unrealizedPnl = this.safeString2 (position, 'unRealizedPnl', 'pnl');
         const rawSide = this.safeString (position, 'positionType');
         const side = (rawSide === '1') ? 'long' : 'short';
         const openType = this.safeString2 (position, 'openType', 'margin_mode');
