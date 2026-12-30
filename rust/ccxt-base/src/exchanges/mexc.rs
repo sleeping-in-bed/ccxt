@@ -697,7 +697,7 @@ impl Mexc {
         let mut swapVolume: Option<String> = self.safe_string_k_opt(&(trade.clone()), "v", &[]);
         if (swapVolume.clone()).is_some() {
             //
-            // swap: fetchTrades
+            // swap: fetchTrades, push.deal (i is the transaction id)
             //
             //     {
             //         "p": 31199,
@@ -708,6 +708,7 @@ impl Mexc {
             //         "t": 1609831235985
             //     }
             //
+            id = self.safe_string_k_opt(&(trade.clone()), "i", &[]);
             timestamp = self.safe_integer_k(&(trade.clone()), "t", &[]).as_i64();
             marketResolved = Some({ let __ba0 = (Value::Null).as_text().map(std::borrow::Cow::into_owned); let __bm1: Option<crate::types::Market> = market.clone(); self.safe_market(__ba0.as_deref(), __bm1.as_ref(), &[]) });
             symbol = self.safe_string_k_opt(&(marketResolved.clone()), "symbol", &[]);
@@ -774,7 +775,7 @@ impl Mexc {
             orderId = self.safe_string_k_opt(&(trade.clone()), "orderId", &[]);
             // if swap
             let mut positionMode: Option<String> = self.safe_string_k_opt(&(trade.clone()), "positionMode", &[]);
-            if (positionMode.clone()).is_some() {
+            if (((positionMode.clone()).is_some()) || ((trade.clone()).contains_key("vol"))) {
                 timestamp = self.safe_integer_k(&(trade.clone()), "timestamp", &[]).as_i64();
                 amountString = self.safe_string_k_opt(&(trade.clone()), "vol", &[]);
                 side = self.parse_contract_order_side(self.safe_string_k_opt(&(trade.clone()), "side", &[]));
@@ -804,7 +805,8 @@ impl Mexc {
                 }
             }
         }
-        if (((id.clone()).is_none()) && (self.safe_bool_k_opt(&(std::sync::Arc::clone(&self.options)), "useCcxtTradeId", &[]).unwrap_or(true))) {
+        // A synthetic public trade id is never evidence of a private contract fill.
+        if (((((id.clone()).is_none()) && (!((trade.clone()).contains_key("vol"))))) && (self.safe_bool_k_opt(&(std::sync::Arc::clone(&self.options)), "useCcxtTradeId", &[]).unwrap_or(true))) {
             id = (self.create_ccxt_trade_id(&[Value::from(timestamp), Value::from(side.clone()), Value::from(amountString.clone()), Value::from(priceString.clone()), Value::from(takerOrMaker.clone())])).as_text().map(std::borrow::Cow::into_owned);
         }
         return { let __bm1: Option<crate::types::Market> = marketResolved.clone(); self.safe_trade({ let mut __m = indexmap::IndexMap::with_capacity(14); __m.insert("id".to_string(), Value::from(id.clone())); __m.insert("order".to_string(), Value::from(orderId.clone())); __m.insert("timestamp".to_string(), Value::from(timestamp)); __m.insert("datetime".to_string(), self.iso8601(&(timestamp))); __m.insert("symbol".to_string(), Value::from(symbol.clone())); __m.insert("type".to_string(), Value::Null); __m.insert("side".to_string(), Value::from(side.clone())); __m.insert("takerOrMaker".to_string(), Value::from(takerOrMaker.clone())); __m.insert("price".to_string(), Value::from(priceString.clone())); __m.insert("amount".to_string(), Value::from(amountString.clone())); __m.insert("cost".to_string(), Value::from(costString.clone())); __m.insert("fee".to_string(), (if let Some(__d) = fee.clone() { Value::Dict(__d) } else { Value::Null })); __m.insert("info".to_string(), Value::from(trade.clone())); std::sync::Arc::new(__m) }, __bm1.as_ref()) };
@@ -4003,7 +4005,7 @@ impl Mexc {
         let mut contracts: Option<String> = self.safe_string_k_opt(&(position.clone()), "holdVol", &[]);
         let entryPrice: Option<f64> = self.safe_number_k(&(position.clone()), "openAvgPrice", &[]).as_f64();
         let mut initialMargin: Option<String> = self.omit_zero(Value::from(self.safe_string_k_opt(&(position.clone()), "im", &[])));
-        let mut unrealizedPnl: Option<String> = self.safe_string_k_opt(&(position.clone()), "unRealizedPnl", &[]);
+        let mut unrealizedPnl: Option<String> = self.safe_string2_opt(&(position.clone()), Value::from("unRealizedPnl"), Value::from("pnl"), &[]);
         let mut rawSide: Option<String> = self.safe_string_k_opt(&(position.clone()), "positionType", &[]);
         let mut side: String = ((if (((rawSide.clone()).as_deref()) == Some("1")) { "long" } else { "short" })).to_string();
         let mut openType: Option<String> = self.safe_string2_opt(&(position.clone()), Value::from("openType"), Value::from("margin_mode"), &[]);
